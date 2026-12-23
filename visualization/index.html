@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recall explorer · Adenosine</title>
+  <link rel="icon" href="assets/adenosine.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="demo.js"></script>
+  <script defer src="field.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 4.7a1.4 1.4 0 0 1 2.1-1.2l12.1 7.3a1.4 1.4 0 0 1 0 2.4L8.1 20.5A1.4 1.4 0 0 1 6 19.3Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="restart" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1.2 7M3 4v6h6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="bolt" viewBox="0 0 24 24"><path d="m14 2-11 12h8l-1 8 11-12h-8Z"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 9a2.8 2.8 0 1 1 4 2.6c-.9.4-1.2 1-1.2 1.9M12 17h.01"/></symbol>
+    <symbol id="flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M7 14h10"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="fit" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H5V3h1M14 3v6h5M8.5 13h7M8.5 17h5"/></symbol>
+    <symbol id="open" viewBox="0 0 24 24"><path d="M7 17 18 6M7 6h11v11"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="M4 5h.2M4 12h.2M4 19h.2M9 5h11M9 12h11M9 19h11"/></symbol>
+    <symbol id="column" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v14a7 3 0 0 0 14 0V5M5 12a7 3 0 0 0 14 0"/></symbol>
+  </svg>
+
+  <header class="masthead">
+    <div class="brand" aria-label="Adenosine">
+      <img class="logo" src="assets/adenosine.svg" alt="">
+      <span>adenosine</span>
+    </div>
+    <h1>Recall explorer</h1>
+    <div class="demo"><svg><use href="#flask"/></svg>Demo data</div>
+    <button class="guide" id="guide" aria-label="Open guide"><svg><use href="#help"/></svg><span>Guide</span></button>
+  </header>
+
+  <main>
+    <section class="viewer" aria-label="Recall simulation">
+      <div id="scene">
+        <canvas id="field" aria-label="Three L1 focus columns connect down to their directory topics in a field of 37 L2 columns. Use the focus buttons or the topic selector to inspect them."></canvas>
+        <div id="hierarchy">
+          <div class="tier-name"><b>L1</b><span>Shared focus</span></div>
+          <div class="tier-name"><b>L2</b><span>Topics</span></div>
+          <div id="focus-items" role="group" aria-label="L1 focus items"></div>
+        </div>
+        <div id="pins" hidden aria-label="Inspect layers">
+          <button data-layer="2" aria-label="Open L2 topic state"><b>L2</b><span>Topic state</span><svg><use href="#open"/></svg></button>
+          <button data-layer="3" aria-label="Open L3 evidence"><b>L3</b><span>Evidence</span><svg><use href="#open"/></svg></button>
+          <button data-layer="4" aria-label="Open L4 source"><b>L4</b><span>Source</span><svg><use href="#open"/></svg></button>
+        </div>
+        <div class="querybar">
+          <div class="query">
+            <label for="questions" class="eyebrow">Recall query</label>
+            <div class="select-wrap">
+              <span id="question"></span><svg><use href="#down"/></svg>
+              <select id="questions"></select>
+            </div>
+          </div>
+          <button class="primary" id="run"><svg><use href="#bolt"/></svg><span>Run recall</span></button>
+        </div>
+        <div class="scene-footer">
+          <div class="legend" id="legend">
+            <span><i class="hit"></i>Recalled <b id="count-hit"></b></span>
+            <span><i class="candidate"></i>Candidate <b id="count-candidate"></b></span>
+            <span><i class="idle"></i>Idle <b id="count-idle"></b></span>
+          </div>
+          <div class="zoom">
+            <button id="minus-zoom" aria-label="Zoom out" title="Zoom out"><svg><use href="#minus"/></svg></button>
+            <output id="scale">100%</output>
+            <button id="plus-zoom" aria-label="Zoom in" title="Zoom in"><svg><use href="#plus"/></svg></button>
+            <button id="reset" aria-label="Fit all columns" title="Fit all columns (Esc)"><svg><use href="#fit"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <div class="transport">
+        <button id="toggle" aria-label="Replay recall"><svg><use href="#restart"/></svg></button>
+        <div class="scrubber">
+          <div class="timing">
+            <input id="seek" type="range" min="0" value="1000" max="1000" aria-label="Recall time">
+            <div id="ticks" aria-hidden="true"></div>
+          </div>
+          <div id="phases" aria-label="Jump to stage"></div>
+        </div>
+        <div class="clock"><output id="time"></output><span id="duration"></span></div>
+        <div class="select-wrap speed">
+          <span id="speed">1×</span><svg><use href="#down"/></svg>
+          <select id="rate" aria-label="Playback speed">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <aside aria-label="Memory inspector">
+      <section class="context">
+        <div class="row">
+          <h2><span class="level">L1</span>Current context</h2>
+          <span class="shared">Shared</span>
+        </div>
+        <p id="focus"></p>
+        <button id="directory"><svg><use href="#list"/></svg>Topic directory <span id="topic-count"></span><svg><use href="#right"/></svg></button>
+      </section>
+      <section class="inspector">
+        <div class="row">
+          <div class="select-wrap column-select">
+            <svg><use href="#column"/></svg><span id="column-id"></span><svg><use href="#down"/></svg>
+            <select id="columns" aria-label="Inspect a column"></select>
+          </div>
+          <div class="arrows">
+            <button id="previous" aria-label="Previous column" title="Previous column"><svg><use href="#right"/></svg></button>
+            <button id="next" aria-label="Next column" title="Next column"><svg><use href="#right"/></svg></button>
+          </div>
+        </div>
+        <div class="row headline" aria-live="polite">
+          <h2 id="topic"></h2>
+          <span id="status"></span>
+        </div>
+        <div class="signal">
+          <div class="row">Activation<span id="intensity"></span></div>
+          <svg id="trace" viewBox="0 0 300 46" preserveAspectRatio="none" role="img" aria-label="Simulated activation over the recall">
+            <defs>
+              <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".36"/><stop offset="1" stop-color="currentColor" stop-opacity=".02"/></linearGradient>
+            </defs>
+            <path class="grid" d="M0 7H300M0 24H300M0 41H300"/>
+            <path id="area" fill="url(#shade)"/>
+            <path id="line" fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+            <circle id="tip" r="3" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="layers">
+          <section>
+            <div class="row"><h3><span class="level">L2</span>Topic state</h3><time id="date"></time></div>
+            <p id="state"></p>
+          </section>
+          <section>
+            <h3><span class="level">L3</span>Evidence</h3>
+            <blockquote id="quote"></blockquote>
+            <div id="speaker"></div>
+          </section>
+          <section>
+            <h3><span class="level">L4</span>Source</h3>
+            <button id="source"><svg><use href="#file"/></svg><span id="file-name"></span><svg><use href="#open"/></svg></button>
+          </section>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="details" aria-labelledby="dialog-title">
+    <div class="row"><h2 id="dialog-title"></h2><button id="dismiss" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <div id="content"></div>
+  </dialog>
+  <template id="instructions">
+    <p>The upper L1 columns show the three tasks in shared focus. Follow the lines down to the linked L2 topics, or select a task to open its part of the directory. Curved arcs across L2 show topics firing together.</p>
+    <h3>Play a recall</h3>
+    <p>Pick a query or press <strong>Run recall</strong>. Violet columns are candidates. The five highest simulated matches light up in mint. The counts cover L2 topics. Drag the timeline or select a stage to pause there. Playback stretches milliseconds into seconds.</p>
+    <h3>Inspect a column</h3>
+    <p>Select a column to pause and zoom in. Choose a layer label to read its contents. Drag while zoomed to pan, use the + and − controls to zoom or press <strong>Esc</strong> to fit the field. The column menu lists every topic, starting with the five matches in rank order.</p>
+    <h3>Trace a memory</h3>
+    <p>Follow a topic from its L2 state to the exact L3 passage. Open the L4 source to see the passage in context. All records, scores and timings are fictional.</p>
+  </template>
+</body>
+</html>
