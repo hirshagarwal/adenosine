@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adenosine"
+version = "0.1.0"
+description = "Local, evidence-backed memory for AI agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+semantic = ["numpy>=1.24", "onnxruntime>=1.16", "tokenizers>=0.15"]
+
+[project.scripts]
+adenosine = "adenosine.cli:main"
+
+[tool.setuptools]
+packages = ["adenosine"]

@@ -1,6 +1,6 @@
 # Tool reference
 
-The [server](../lighthouse.py) exposes three tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration.
+The [server](../adenosine/cli.py) exposes three tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration or [the library guide](library.md) for in-process use.
 
 | Tool | Inputs | Response |
 | --- | --- | --- |

@@ -13,6 +13,10 @@
 *.sqlite*
 *.jsonl
 *.ndjson
+# Transcript benchmarks are local by default. Allow only the reviewed examples.
+/testdata/*
+!/testdata/examples.jsonl
+/reports/
 *.bak
 *.onnx
 *.safetensors

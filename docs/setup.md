@@ -1,6 +1,6 @@
 # Getting started
 
-Run commands from the repository root. The examples use Python 3.14 with SQLite FTS5. Use `py -3.14` on Windows if `python` points to another interpreter.
+Run commands from the repository root. The package requires Python 3.10+ with SQLite FTS5. The examples use Python 3.14. Use `py -3.14` on Windows if `python` points to another interpreter.
 
 ## Try the local demo
 
@@ -9,6 +9,8 @@ python lighthouse.py --lexical demo
 ```
 
 The demo uses only the standard library and synthetic data in memory. One agent saves a decision and another retrieves the current context, the topic, and its supporting evidence.
+
+The same commands work with `python -m adenosine` or the `adenosine` command after `python -m pip install .`. These use `.local/memory.db` and `.models/` under the **working directory**. The original `lighthouse.py` launcher keeps both defaults relative to the checkout. Pass `--db` and `--model-dir` before the subcommand to select explicit locations. See [the Python integration guide](library.md) to call the library directly.
 
 ## Install optional features
 
@@ -23,7 +25,7 @@ python -m venv .venv
 | PowerShell | `.\.venv\Scripts\Activate.ps1` |
 | Bash or Zsh | `source .venv/bin/activate` |
 
-Install the MCP SDK and local embedding dependencies with the virtual environment active.
+Install the pinned development environment with the virtual environment active. For just the standalone MCP server or embeddings, the package also offers `python -m pip install ".[mcp]"` and `python -m pip install ".[semantic]"`.
 
 ```sh
 python -m pip install -r requirements.txt
@@ -81,4 +83,4 @@ python -m unittest -v
 python evaluate.py
 ```
 
-The test suite skips optional integrations when dependencies are absent. The comparison script needs the model and embedding dependencies. It tests keyword and hybrid retrieval against synthetic questions with and without distractors. Neither command needs a personal archive.
+The suite skips optional integrations when dependencies are absent. The [transcript evaluation](evaluation.md) writes a Markdown report and a JSON file under `reports/`. It includes hybrid search when local dependencies and weights are available. Neither command needs a personal archive.
