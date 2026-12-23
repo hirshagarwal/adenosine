@@ -6,10 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from benchmarks import evaluate
 from benchmarks.corpus import DECISIONS, EXAMPLES, generate, generated_corpus, load
 from benchmarks.report import compare, failures, summarize
 from benchmarks.retrieval import measure
-import evaluate
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -112,7 +112,7 @@ class BenchmarkTests(unittest.TestCase):
         result["modes"]["keyword"][0]["checks"]["privacy"] = False
         self.assertTrue(failures(result))
 
-    @patch("evaluate.MiniLM", side_effect=ImportError)
+    @patch("benchmarks.evaluate.MiniLM", side_effect=ImportError)
     def test_optional_model(self, model):
         self.assertEqual(evaluate.select_modes("keyword", self.root), (["keyword"], None, None))
         model.assert_not_called()

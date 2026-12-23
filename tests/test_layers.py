@@ -4,11 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from memory import Memory, estimate_tokens
-from stores import InMemoryStore, SQLiteStore
-from records import Record
+from adenosine import InMemoryStore, Memory, Record, SQLiteStore, estimate_tokens
 
-MODEL = Path(__file__).with_name(".models")
+MODEL = Path(__file__).resolve().parents[1] / "local" / "models"
 
 
 class LayerTests(unittest.TestCase):
@@ -256,7 +254,7 @@ class LayerTests(unittest.TestCase):
     @unittest.skipUnless((MODEL/"model.onnx").exists() and importlib.util.find_spec("onnxruntime"),
                          "optional MiniLM weights and libraries needed")
     def test_real_semantics_model_swap_and_rebuild(self):
-        from semantics import MiniLM
+        from adenosine import MiniLM
         self.store.encoder = MiniLM(MODEL)
         _, refs = self.capture("Mia: The automobile is parked in the garage.", title="Transport",
                                topics=[], people=[])

@@ -12,10 +12,10 @@ dependencies = []
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.12,<2"]
-semantic = ["numpy>=1.24", "onnxruntime>=1.16", "tokenizers>=0.15"]
+semantic = ["numpy>=1.24", "onnxruntime>=1.16", "tokenizers>=0.15,<1"]
 
 [project.scripts]
 adenosine = "adenosine.cli:main"
 
-[tool.setuptools]
-packages = ["adenosine"]
+[tool.setuptools.packages.find]
+where = ["src"]

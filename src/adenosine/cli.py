@@ -56,8 +56,8 @@ def make_server(agent):
 
 def parser(base_dir):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--db", type=Path, default=base_dir / ".local/memory.db")
-    p.add_argument("--model-dir", type=Path, default=base_dir / ".models")
+    p.add_argument("--db", type=Path, default=base_dir / "local/archives/memory.db")
+    p.add_argument("--model-dir", type=Path, default=base_dir / "local/models")
     p.add_argument("--agent", default="local-agent", help="Writer/model provenance label")
     p.add_argument("--private-topic", help="Set by the trusted host only for explicit private requests")
     p.add_argument("--approve", help="Authorize a single note ref or one uncited state write")

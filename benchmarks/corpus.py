@@ -7,8 +7,9 @@ from pathlib import Path
 import random
 
 
-DATA = Path(__file__).resolve().parents[1] / "testdata"
-EXAMPLES = DATA / "examples.jsonl"
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = Path(__file__).resolve().parent / "fixtures" / "examples.jsonl"
+GENERATED = ROOT / "local" / "corpora" / "generated"
 
 # Each decision has a literal cue, a paraphrase and a distinct follow-up topic.
 DECISIONS = [
@@ -95,14 +96,16 @@ def generate(size, seed):
         yield row
 
 
-def generated_corpus(size, seed, root=DATA):
+def generated_corpus(size, seed, root=None):
     """Keep immutable, content-addressed inputs for comparing later runs."""
+    examples_path = (root / EXAMPLES.name) if root is not None else EXAMPLES
     if size == 0:
-        return root / EXAMPLES.name
-    examples = (root / EXAMPLES.name).read_bytes().rstrip() + b"\n"
+        return examples_path
+    examples = examples_path.read_bytes().rstrip() + b"\n"
     rows = (json.dumps(row, ensure_ascii=False) + "\n" for row in generate(size, seed))
     data = examples + "".join(rows).encode("utf-8")
-    path = root / "generated" / f"calls-{size}-{seed}-{sha256(data).hexdigest()[:12]}.jsonl"
+    out_dir = (root / "generated") if root is not None else GENERATED
+    path = out_dir / f"calls-{size}-{seed}-{sha256(data).hexdigest()[:12]}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         path.write_bytes(data)

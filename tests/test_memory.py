@@ -2,8 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from memory import Memory, Record
-from stores import InMemoryStore, SQLiteStore
+from adenosine import InMemoryStore, Memory, Record, SQLiteStore
 
 
 class MemoryTests(unittest.TestCase):

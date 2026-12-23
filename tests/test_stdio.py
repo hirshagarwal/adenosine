@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from stores import SQLiteStore
+from adenosine import SQLiteStore
 
 
 @unittest.skipUnless(find_spec("mcp"), "optional MCP SDK needed")
@@ -18,7 +18,7 @@ class StdioTests(unittest.TestCase):
 
         async def run(path, writer, citation):
             params = StdioServerParameters(command=sys.executable, args=[
-                "-B", str(Path(__file__).with_name("lighthouse.py")),
+                "-B", "-m", "adenosine",
                 "--db", str(path), "--lexical", "--agent", writer, "serve"])
             async with stdio_client(params) as (reader, sender):
                 async with ClientSession(reader, sender) as client:

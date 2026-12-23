@@ -1,7 +1,8 @@
 # Optional one-time download. Inference never downloads files.
 $ErrorActionPreference = 'Stop'
 $base = 'https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41'
-$folder = Join-Path $PSScriptRoot '.models'
+$root = Split-Path -Parent $PSScriptRoot
+$folder = Join-Path $root 'local\models'
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $model = Join-Path $folder 'model.onnx'
 $tokenizer = Join-Path $folder 'tokenizer.json'

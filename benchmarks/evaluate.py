@@ -7,12 +7,12 @@ import platform
 import sqlite3
 
 from adenosine import InMemoryStore, Memory, MiniLM
-from benchmarks.corpus import generated_corpus, load
-from benchmarks.report import compare, failures, markdown, summarize
-from benchmarks.retrieval import measure
+from .corpus import generated_corpus, load
+from .report import compare, failures, markdown, summarize
+from .retrieval import measure
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 CASES = [
@@ -31,7 +31,7 @@ CASES = [
 ]
 
 
-def evaluate(model_dir=ROOT / ".models"):
+def evaluate(model_dir=ROOT / "local" / "models"):
     """Original twelve-question smoke comparison, retained for existing callers."""
     encoder = MiniLM(model_dir)
     report = []
@@ -81,7 +81,7 @@ def select_modes(mode, folder):
 
 def run(args):
     now = datetime.now(timezone.utc)
-    path = args.report or ROOT / "reports" / now.strftime("run-%Y%m%dT%H%M%S-%fZ.md")
+    path = args.report or ROOT / "local" / "reports" / now.strftime("run-%Y%m%dT%H%M%S-%fZ.md")
     if path.suffix.lower() != ".md":
         raise ValueError("Use a .md path for the report")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,8 +127,8 @@ def main(argv=None):
     inputs.add_argument("--smoke", action="store_true", help="Run the original 12-question model comparison as JSON")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=["auto", "keyword", "hybrid", "both"], default="auto")
-    parser.add_argument("--model-dir", type=Path, default=ROOT / ".models")
-    parser.add_argument("--report", type=Path, help="Markdown output path (default reports/run-<UTC>.md)")
+    parser.add_argument("--model-dir", type=Path, default=ROOT / "local" / "models")
+    parser.add_argument("--report", type=Path, help="Markdown output path (default local/reports/run-<UTC>.md)")
     parser.add_argument("--baseline", type=Path, help="Prior .md or .json report on the same corpus")
     parser.add_argument("--min-hit5", type=float, default=0, help="Fail if any mode scores below this fraction (0–1)")
     args = parser.parse_args(argv)

@@ -1,5 +1,6 @@
 """Public package, standalone launchers and Lighthouse transcript capture."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,7 +12,8 @@ from adenosine import InMemoryStore, Memory, SQLiteStore
 from adenosine.lighthouse import ingest_transcript
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
 
 
 class LibraryTests(unittest.TestCase):
@@ -29,7 +31,7 @@ with adenosine.InMemoryStore() as store:
     assert adenosine.Memory(store).read().record.ref == 'L1'
 """
         with tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(ROOT)],
+            result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(SRC)],
                                     cwd=tmp, check=True, capture_output=True)
             self.assertEqual(result.stdout, b"")
             self.assertEqual(list(Path(tmp).iterdir()), [])
@@ -41,12 +43,13 @@ with adenosine.InMemoryStore() as store:
                 Memory(store, author="host").write("L1", "Shared context")
             with self.assertRaises(sqlite3.ProgrammingError):
                 store.get("L1")
-            for command in (["-m", "adenosine"], ["lighthouse.py"]):
-                out = subprocess.check_output([sys.executable, "-S", *command,
-                                               "--db", str(path), "--lexical", "read"], cwd=ROOT)
-                record = json.loads(out)["record"]
-                self.assertEqual(record["content"], "Shared context")
-                self.assertEqual(record["author"], "host")
+            env = os.environ | {"PYTHONPATH": str(SRC)}
+            out = subprocess.check_output([sys.executable, "-S", "-m", "adenosine",
+                                           "--db", str(path), "--lexical", "read"],
+                                          cwd=ROOT, env=env)
+            record = json.loads(out)["record"]
+            self.assertEqual(record["content"], "Shared context")
+            self.assertEqual(record["author"], "host")
 
 
 class TranscriptReader:

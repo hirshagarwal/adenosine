@@ -6,22 +6,22 @@ Run these commands in the Adenosine checkout. All tests use in-memory or tempora
 
 | Command | What it exercises |
 | --- | --- |
-| `python -m unittest -v` | Library and CLI compatibility, transcript capture, memory behavior, privacy, ranking, benchmark scores and reports. The real MCP and MiniLM tests run when available. |
-| `python evaluate.py --size 0 --mode keyword` | Six questions against the three [example transcripts](../testdata/examples.jsonl) using only the standard library. |
-| `python evaluate.py` | Three examples plus 500 generated transcripts with seed 42. Includes hybrid search when local dependencies and weights are available. |
-| `python evaluate.py --mode both` | Require keyword and hybrid results on identical data. See [model setup](setup.md#install-optional-features). |
-| `python evaluate.py --mode hybrid --model-dir .models` | Measure hybrid retrieval alone. |
-| `python evaluate.py --size 2000 --seed 7 --mode keyword` | Stress retrieval with a larger, different sample. |
-| `python evaluate.py --smoke` | Original 12-question model comparison with zero and 200 distractors. Prints JSON to the terminal. |
+| `uv run python -m unittest -v` | Library and CLI compatibility, transcript capture, memory behavior, privacy, ranking, benchmark scores and reports. The real MCP and MiniLM tests run when available. |
+| `uv run python -m benchmarks --size 0 --mode keyword` | Six questions against the three [example transcripts](../benchmarks/fixtures/examples.jsonl) using only the standard library. |
+| `uv run python -m benchmarks` | Three examples plus 500 generated transcripts with seed 42. Includes hybrid search when local dependencies and weights are available. |
+| `uv run python -m benchmarks --mode both` | Require keyword and hybrid results on identical data. See [model setup](setup.md#download-optional-semantic-weights-minilm). |
+| `uv run python -m benchmarks --mode hybrid --model-dir local/models` | Measure hybrid retrieval alone. |
+| `uv run python -m benchmarks --size 2000 --seed 7 --mode keyword` | Stress retrieval with a larger, different sample. |
+| `uv run python -m benchmarks --smoke` | Original 12-question model comparison with zero and 200 distractors. Prints JSON to the terminal. |
 
 The default benchmark includes 456 questions. It tests literal matches, paraphrases, speakers with repeated names, dates, retrieval after long passages, private topics, multiple required passages, historical snapshots and corrections. Some transcripts contribute distractors only. The generator samples project and decision pairs without replacement and uses distinct phase names for larger batches. These are synthetic conversations. Use separately labeled, held-out examples to judge performance on your workload.
 
 ## Compare two runs
 
 ```sh
-python evaluate.py --mode keyword --report reports/before.md
+uv run python -m benchmarks --mode keyword --report local/reports/before.md
 # Change the retrieval implementation, then run the same questions.
-python evaluate.py --mode keyword --baseline reports/before.md --report reports/after.md
+uv run python -m benchmarks --mode keyword --baseline local/reports/before.md --report local/reports/after.md
 ```
 
 Each run saves a Markdown summary and a matching JSON file with every case. Keep both together. The default filenames include the UTC time. An explicit `--report` path replaces the files with that name. Comparisons read the JSON file, check the corpus SHA-256 and report changes for each shared mode. If the generator changes, use `--corpus` with the original file listed in the report.
@@ -34,12 +34,12 @@ Each run saves a Markdown summary and a matching JSON file with every case. Keep
 
 ## Use a local corpus
 
-Generated inputs live in `testdata/generated/`. Git ignores everything under `testdata/` except `examples.jsonl`, and ignores `reports/`. Keep personal material out of the example file. Reports omit transcript bodies and queries, but categories, scores and case numbers can still be sensitive. The local corpus files contain the complete original text.
+Generated inputs live in `local/corpora/generated/` and reports live in `local/reports/`. Everything inside `local/` (except `local/README.md`) is git-ignored. Keep personal material out of the committed fixture (`benchmarks/fixtures/examples.jsonl`). Reports omit transcript bodies and queries, but categories, scores and case numbers can still be sensitive. The local corpus files contain the complete original text.
 
-To try the format, copy the examples to `testdata/local.jsonl` and run the following command.
+To try the format, copy the examples to `local/corpora/sample.jsonl` and run the following command.
 
 ```sh
-python evaluate.py --corpus testdata/local.jsonl --mode keyword
+uv run python -m benchmarks --corpus local/corpora/sample.jsonl --mode keyword
 ```
 
 Supply one UTF-8 JSON object per line. Escape newlines inside the content. The following example is shown on multiple lines for readability.

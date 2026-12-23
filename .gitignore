@@ -1,4 +1,8 @@
-# Local archives, test runs, exports and model weights
+# Uncommitted local workspace (archives, models, exports, corpora, reports, scratch harnesses)
+/local/*
+!/local/README.md
+
+# Legacy and safety-net ignores for personal data, databases, exports, and model weights
 .local/
 .models/
 /data/
@@ -6,6 +10,8 @@
 /exports/
 /transcripts/
 /private/
+/testdata/
+/reports/
 *.db
 *.db-*
 *.db.*
@@ -13,10 +19,8 @@
 *.sqlite*
 *.jsonl
 *.ndjson
-# Transcript benchmarks are local by default. Allow only the reviewed examples.
-/testdata/*
-!/testdata/examples.jsonl
-/reports/
+# Allow only the committed public benchmark fixture
+!/benchmarks/fixtures/examples.jsonl
 *.bak
 *.onnx
 *.safetensors
