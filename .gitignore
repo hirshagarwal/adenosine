@@ -1,0 +1,66 @@
+# Local archives, test runs, exports and model weights
+.local/
+.models/
+/data/
+/backups/
+/exports/
+/transcripts/
+/private/
+*.db
+*.db-*
+*.db.*
+*.db3*
+*.sqlite*
+*.jsonl
+*.ndjson
+*.bak
+*.onnx
+*.safetensors
+
+# Personal project notes kept beside the checkout
+/Associative_memory_brief*.md
+/brief.md
+/Lighthouse_MVP_plan*.md
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+/secrets/
+/credentials.json
+/mcp.json
+/.mcp.json
+/.codex/
+/.claude/settings.local.json
+
+# Python environments, build output and tool caches
+.venv/
+.venv-*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Editor and operating system files
+.idea/
+.vscode/
+*.swp
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini

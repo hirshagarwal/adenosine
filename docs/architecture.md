@@ -1,0 +1,43 @@
+# Architecture
+
+Adenosine keeps a small working context in front of a persistent local archive. A client can start at any level and follow references to the original text.
+
+| Level | Contents | How it changes |
+| --- | --- | --- |
+| L1 · Current context | Editable focus and a short directory | The agent updates the focus. The store builds the directory on each read. |
+| L2 · Topic state | Dated statements with evidence IDs | New statements supersede older values of the same fact. |
+| L3 · Evidence | Exact passages, offsets, speakers, and neighbors | The importer splits a source once, preserving its wording. |
+| L4 · Sources | Original text and provenance | An edit creates a new immutable version. |
+
+## Storage
+
+The authoritative SQLite tables are `memory` for JSON records and `usage` for explicitly submitted requests. They can be read without a particular agent, model or SDK. The catalog, reverse references, FTS5 postings and vector rows are disposable. Store operations use transactions. The in-memory variant uses the identical SQLite schema. Missing source fidelity is treated as unknown.
+
+## Sources and evidence
+
+A trusted importer registers a UTF-8 snapshot. Capture metadata includes the author's or model's label, event date, media type, origin, fidelity, people and topics. A version points to the ID it replaces. Each source receives a new ID. Avoid re-importing identical files unnecessarily. L3 IDs derive from the original source ID and passage number. The stored offsets preserve CRLF and Unicode code points, and adjacent passages link both ways. Splitting recognizes headings, speaker labels and blank lines, subdividing long sections at around 1,000 characters.
+
+Original records and passages cannot be overwritten by an agent. A model-written export is useful context even though it cannot confirm a quote. Historical questions can open exact IDs or use dates. Importing a summary never recreates missing original text.
+
+## Current state and bounded context
+
+The state key combines privacy scope, topic, item and fact, with case folded for identity. A newer event date hides older values for that key. Same-date alternatives carry a conflict flag. Use distinct item identifiers for different people who share a name. Topics with more than 12 current lines group by item. Every view is assembled from the dated records at read time.
+
+The focus text is temporary. Replacing it saves no historical transcript. Status and evidence IDs establish dependencies. A superseded link marks the affected line stale. A stale linked focus is replaced in the response by a prompt to check the references. A weekday mismatch is flagged for review. These checks cannot verify arbitrary prose assertions, so a client must consult the cited record for consequential decisions.
+
+L1 fits the focus and up to ten topic lines into 500 estimated tokens and 4,000 characters. The default estimate rounds UTF-8 byte count up in groups of four. A host may supply its own token counter. The limit covers visible memory text, excluding tool protocol metadata. Pages are at most 4,000 characters per read and excerpts at most 320 characters per hit. The client controls cumulative context and should stop fetching when it has sufficient evidence.
+
+## Retrieval and learning
+
+Known IDs resolve directly. Lexical retrieval uses FTS5 over text, names, dates, topics and other metadata. For registered originals, full text is indexed through L3 and L4 is the register. Up to 100 lexical candidates and 40 vector candidates enter a deterministic ranking based on word coverage, BM25 position, phrase matches, similarity and record type. An exact ID or historical query bypasses learned suggestions.
+
+[MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) runs on CPU through ONNX Runtime. Masked mean pooling and normalization yield one vector per indexed record. The encoder ID includes a version and fingerprints of the weights and tokenizer. Only the current model's vectors participate. Cosine similarity is scanned in batches over visible records, with an initial 0.45 cutoff. The cost of a vector search grows with the number of visible records. Index rebuilds run synchronously and can be done on a copy. To swap the encoder, provide a compatible `name`, `encode` and `similarities` implementation to the store. Use `rebuild(vectors_only=True)` to refresh that index independently.
+
+Similarity between public requests uses token-set overlap with a 90-day half-life, over the latest 1,000 submitted requests. A score of at least 0.50 permits a single extra result. Repeated joint use with weighted support of at least 1.25 yields up to five connections with example request IDs. This never boosts or replaces direct results. Private queries cannot submit feedback. Explicitly helpful references alone contribute. These are initial settings for local measurement.
+
+## Integrity and control
+
+- Run `audit` for row counts, fidelity, vector identities, database integrity and passage and dependency checks. The backup command refuses an existing destination and verifies a separately opened copy. Restoring uses that copy under a new path. Archive and backup files need the same protection.
+- `rebuild` regenerates derived indexes from records. `rebuild --vectors-only` requires a loaded encoder. A failed encoder during ingestion rolls back the full write. Use lexical mode if the runtime is unavailable.
+- `store.forget(ref)` previews removal. This trusted Python method is unavailable to the model. A passage belongs to an immutable original, so the preview includes that whole source family, related passages, dependent rows and affected use records. Review it and obtain explicit approval before passing `confirm=True`. The local operation removes those records, rebuilds the indexes and compacts the database. Unlinked free-text copies, original files, backups, remote stores and text already in client context need a separate review. Physical media erasure is outside the scope of this operation.
+- Host code assigns private labels, supplies real writer identities, authorizes durable notes and verifies requests before external actions. There is no automated sensitive-text classifier. A user-raised topic should be handled in its own short-lived private process. Do not give the agent file-system authority over the archive.

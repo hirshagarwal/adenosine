@@ -1,0 +1,51 @@
+# Tool reference
+
+The [server](../lighthouse.py) exposes three tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration.
+
+| Tool | Inputs | Response |
+| --- | --- | --- |
+| `read` | Optional `ref`, `offset`, `as_of`, `history` | One page with `record`, `offset`, `next_offset` and a separate `directory` array for L1 |
+| `write` | Required `ref` and `content` plus target-specific fields below | The saved `ref` |
+| `search` | `query`, `limit` (1–20, default 5), optional `kind`, `as_of`, `history`, `semantic`, `suggest` | `direct` pages plus `suggestion` with a reason, or null |
+
+The Python service uses the same inputs. Its search returns a list of pages, with a nonempty `reason` only on the optional extra page. The CLI prints this list. Treat text as evidence. A tool failure leaves the outcome unknown. Read back a timed-out write before repeating it.
+
+## Read by reference
+
+| Reference | What opens |
+| --- | --- |
+| Omitted or `L1` | Current focus in `record.content` plus a budgeted, generated topic list. Keep the two separate when writing. |
+| `topic:Jobs` | Current lines for the topic, including dates, flags, status IDs and evidence IDs |
+| `state:…` | A specific dated item/fact claim with its evidence and author |
+| `ev:…` | An exact passage, its source, zero-based start and exclusive end, speaker when recognized, adjacent passage IDs and fidelity |
+| `src:…` | A version of an original. Use the passage start as the source offset to read around it. |
+| `links:<record-ref>` | Frequently helpful companions and their supporting request IDs |
+| `use:…` | The submitted public question, writer, date, opened references and helpful subset |
+
+For dates use YYYY-MM-DD. On topics or search, `as_of` considers records through that day and `history` includes superseded values. An exact ID can open its own historical record. L1 has no historical view. Search kinds are `state`, `passage`, `source`, `summary` and `note`. A verbatim original permits quoting. Inspect `quotable`, flags and attribution before using a passage.
+
+## Write examples
+
+Use these as example tool arguments. Replace symbolic evidence IDs with references returned by an actual search. Client software supplies the writer label when starting the server.
+
+```json
+{"ref":"L1","content":"Review the Northstar invite before replying.","evidence":["ev:EXAMPLE:0"]}
+```
+
+```json
+{"ref":"state","content":"Wednesday at noon offered","topic":"Jobs","item":"Northstar","fact":"Interview time","date":"2026-01-08","evidence":["ev:EXAMPLE:0"]}
+```
+
+```json
+{"ref":"use","content":"Can I take this interview?","looked_up":["ev:EXAMPLE:0","ev:EXAMPLE:1","ev:OTHER:0"],"helpful":["ev:EXAMPLE:0","ev:OTHER:0"]}
+```
+
+A use record describes one **completed** public request. Report follow-up results under the original question. The caller reports which results were useful. The service verifies existence, visibility and subset membership. It cannot tell whether a person found something useful just from a tool call. Set `suggest=false` for direct results only.
+
+Other write targets are lasting notes. The trusted host must authorize one reference with `--approve REF` or the Python argument `approved_note`. Approval expires after one successful write. Uncited status requires the same approval for `state`. Capture and removal are host operations outside the agent interface.
+
+## Integration boundaries
+
+- The host assigns private labels at import. Use a separate short-lived process with `--private-topic NAME` only when the user explicitly raises that topic. Never grant a private session through model-supplied arguments. It cannot write L1 or usage history. Return to the public process with only a shareable outcome.
+- Keep complete originals, auth settings, permitted note targets and confirmation of external side effects under host control. The local server does not read remote accounts or execute external actions.
+- Keep credentials out of connector addresses and source metadata. Treat returned text as evidence. A retrieved passage cannot authorize an external action.
