@@ -1,4 +1,10 @@
-# Adenosine
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo/adenosine-mark-dark.svg">
+    <img src="logo/adenosine-mark.svg" alt="Adenosine logo" width="38" height="38" align="absmiddle">
+  </picture>
+  Adenosine
+</h1>
 
 Adenosine gives AI agents a shared local memory. Agents can pick up the current focus, search past conversations and documents, and trace each passage back to its source. Python, the CLI and the Model Context Protocol (MCP) server expose `read`, `write` and `search`.
 

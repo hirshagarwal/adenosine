@@ -32,7 +32,7 @@ pre, code { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(-
 header, footer { background: white; display: flex; gap: 14px; align-items: center; padding: 14px 3vw; min-width: 0; }
 header { border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { font-size: 19px; font-weight: 680; display: flex; align-items: center; gap: 10px; letter-spacing: -.03em; }
-.brand svg { color: var(--accent); }
+.brand img { display: block; flex-shrink: 0; }
 #live, #mode { font-size: 13px; color: var(--muted); }
 #live { color: var(--err); }
 #live.up { color: var(--new); }

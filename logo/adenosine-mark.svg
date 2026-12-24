@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-64 -98 240 240" width="240" height="240" role="img" aria-label="Adenosine mark">
+  <g fill="#16243F" stroke="#16243F" stroke-width="16" stroke-linejoin="round">
+    <polygon points="0,-45 38.97,-22.5 38.97,22.5 0,45 -38.97,22.5 -38.97,-22.5"/>
+    <polygon points="128.25,0 104.07,33.29 64.93,20.57 64.93,-20.57 104.07,-33.29"/>
+    <polygon points="112.1,58.01 151.24,70.73 151.24,111.87 112.1,124.59 87.92,91.3"/>
+  </g>
+  <circle cx="0" cy="-76" r="13" fill="#F08A24"/>
+</svg>

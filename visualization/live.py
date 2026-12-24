@@ -33,6 +33,11 @@ from adenosine.records import day, today  # noqa: E402
 from adenosine.stores import decode  # noqa: E402
 
 STATIC = HERE / "live"
+LOGO = ROOT / "logo"
+BRAND_FILES = {
+    "/adenosine-mark.svg": LOGO / "adenosine-mark.svg",
+    "/adenosine-icon.svg": LOGO / "adenosine-icon.svg",
+}
 DEMO = HERE / "sample-conversations.json"
 SOURCE_PAGE = 10
 PASSAGE_PAGE = 12
@@ -681,6 +686,8 @@ def make_handler(lab, worker, hub, port):
             path, _, query = self.path.partition("?")
             if path == "/favicon.ico":
                 return self.send(204, b"")
+            if path in BRAND_FILES and BRAND_FILES[path].is_file():
+                return self.send(200, BRAND_FILES[path].read_bytes(), types[".svg"])
             if path == "/api/state":
                 state = worker.submit(lambda: dict(snapshot=lab.snapshot(), log=lab.log.copy()))
                 return self.send(200, state.result())

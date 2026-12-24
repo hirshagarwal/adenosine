@@ -159,6 +159,12 @@ class LiveInspectorTests(unittest.TestCase):
                         state = json.load(response)
                     self.assertNotIn("SECRET", json.dumps(state))
                     self.assertEqual(len(state["log"]), 4)
+                    base = f"http://127.0.0.1:{server.server_port}/"
+                    for asset in ("adenosine-mark.svg", "adenosine-icon.svg"):
+                        with urlopen(base + asset, timeout=5) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertTrue(response.headers["Content-Type"].startswith("image/svg+xml"))
+                            self.assertIn(b"<svg", response.read())
                 finally:
                     server.shutdown()
                     thread.join()
