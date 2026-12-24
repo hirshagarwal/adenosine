@@ -1,24 +1,28 @@
 # Tool reference
 
-The [server](../src/adenosine/cli.py) exposes four tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration or [the library guide](library.md) for in-process use.
+The [server](../src/adenosine/cli.py) exposes eight tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration or [the library guide](library.md) for in-process use.
 
 | Tool | Inputs | Response |
 | --- | --- | --- |
-| `read` | Optional `ref`, `offset`, `as_of`, `history` | One page with `record`, `offset`, `next_offset` and a separate `directory` array for L1 |
+| `read` | Optional `ref`, `offset`, `as_of`, `history`, `revision` | One page with `record`, `offset`, `next_offset` and a separate `directory` array for L1 |
 | `write` | Required `ref` and `content` plus target-specific fields below | The saved `ref` |
+| `write_concept` | `ref`, `title`, `content`, optional `evidence`, `expected_revision` (default 0) | Saved L2 revision metadata |
+| `revision_history` | `ref`, optional `offset`, `limit` (1–100) | Newest-first metadata and `next_offset` |
+| `retire_concept` | `ref`, `expected_revision` | Retirement revision metadata |
+| `restore_revision` | `ref`, `revision` to restore, `expected_revision` of the current version | New L1 or L2 revision metadata |
 | `fetch` | `query`, optional `limit` (default 5) and `token_budget` (default 2,000) | Ranked `hits` with reasons, `tokens`, `token_budget` and a null `fetch_id` |
 | `search` | `query`, `limit` (1–20, default 5), optional `kind`, `as_of`, `history`, `semantic`, `suggest` | `direct` pages plus `suggestion` with a reason, or null |
 
 Use `fetch` for current context. The host supplies L1 separately. The MCP tool reads memory without recording a turn. [Python and CLI hosts](library.md#fetch-and-log-a-turn) can opt into logging. Page text counts toward the budget. Reserve extra context for JSON, provenance and tool instructions.
 
-The Python service accepts the same inputs. Its search returns a list of pages, with a nonempty `reason` only on the optional extra page. The CLI prints this list. Treat text as evidence. A tool failure leaves the outcome unknown. Read back a timed-out write before repeating it.
+See the [Python revision API](library.md#edit-core-context-and-concepts) for in-process use. Its search returns a list of pages, with a nonempty `reason` only on the optional extra page. The CLI prints this list. Treat text as evidence. A tool failure leaves the outcome unknown. Read back a timed-out write before repeating it.
 
 ## Read by reference
 
 | Reference | What opens |
 | --- | --- |
-| Omitted or `L1` | Current focus in `record.content` plus a budgeted directory of groups and topics. Keep the two separate when writing. |
-| `L2` | Learned groups ranked by strength, followed by topic entries for explicit facts |
+| Omitted or `L1` | Core context in `record.content` plus a budgeted directory of groups and topics. Keep the two separate when writing. |
+| `L2` | Active concepts, learned groups and topic entries for explicit facts |
 | `cluster:…` | Member passages and recent supporting request IDs. Use `record.evidence` to open originals. |
 | `topic:Jobs` | Groups containing passages tagged Jobs or cited by Jobs facts, followed by dated statements and evidence IDs |
 | `state:…` | A specific dated item/fact claim with its evidence and author |
@@ -27,9 +31,23 @@ The Python service accepts the same inputs. Its search returns a list of pages, 
 | `links:<record-ref>` | Frequently helpful companions and their supporting request IDs |
 | `use:…` | The submitted public question, writer, date, opened references and helpful subset |
 
-For dates use YYYY-MM-DD. On topics or search, `as_of` considers records through that day and `history` includes superseded values. An exact ID can open its own historical record. L1 has no historical view. Search kinds are `cluster`, `state`, `passage`, `source`, `summary` and `note`. A verbatim original permits quoting. Inspect `quotable`, flags and attribution before using a passage.
+For dates use YYYY-MM-DD. On topics or search, `as_of` considers records through that day and `history` includes superseded values. An exact ID can open its own historical record. Read a saved L1 or concept version using `revision` alone with an optional page offset. Search kinds are `concept`, `cluster`, `state`, `passage`, `source`, `summary` and `note`. A verbatim original permits quoting. Inspect `quotable`, flags and attribution before using a passage.
 
 Use `search("interview", kind="cluster")` to rank groups by matching terms in their member text and metadata, breaking ties by group rank. Ordinary document searches keep their existing ranking. Use `as_of` to reconstruct the groups active on a particular date. The `history` switch applies to stored records. A cluster can change membership, so submit individual helpful passage IDs in feedback. See [the promotion rule](architecture.md#learned-l2-groups).
+
+## Edit and restore
+
+For L1, call `write` with the complete body, evidence and `expected_revision`. For L2, call `write_concept` with a stable reference. Use 0 for a new record. On a stale revision, retrieve the current body and reapply only the intended changes.
+
+```sh
+uv run adenosine write-concept projects/example.md Example "First version"
+uv run adenosine write-concept projects/example.md Example "Second version" --expected-revision 1
+uv run adenosine revision-history projects/example.md
+uv run adenosine read projects/example.md --revision 1
+uv run adenosine restore-revision projects/example.md 1 --expected-revision 2
+```
+
+To match Lighthouse’s core size, pass `--l1-token-budget 1600 --l1-character-budget 4800` before the command, including when starting `serve`.
 
 ## Write examples
 

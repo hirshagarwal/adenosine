@@ -7,6 +7,7 @@ from itertools import combinations
 from math import fsum, isfinite
 
 from .records import Record
+from .storage import AssociationStore
 
 
 _RETRIEVAL_RANK_WEIGHTS = (1.0, .7, .4)
@@ -79,10 +80,13 @@ class Cluster:
 
 class Associations:
     """One date-bounded snapshot of public feedback, shared by links and L2."""
-    def __init__(self, store, now, policy, *, exclude_turn=None):
+    def __init__(self, store: AssociationStore, now, policy, *, exclude_turn=None):
         self.store = store
         self.now = now
         self.policy = policy
+        self.pruned = defaultdict(set)
+        for a, b, observation in store.pruned_links(now):
+            self.pruned[a, b].add(observation)
         self.events = dict(store.uses(until=now))
         self.weights = {key: policy.weight(event["date"], now)
                         for key, event in self.events.items()}
@@ -99,7 +103,7 @@ class Associations:
             if target is not None and target not in refs:
                 continue
             for pair in combinations(refs, 2):
-                if target is None or target in pair:
+                if (target is None or target in pair) and use not in self.pruned.get(pair, ()):
                     proofs[pair].append(use)
         for pair, uses in proofs.items():
             strength = fsum(self.weights[u] for u in uses)
@@ -131,6 +135,8 @@ class Associations:
                 distance_weight = _RETRIEVAL_DISTANCE_WEIGHTS[distance - 1]
                 age_weight = self.turn_weights[key]
                 for pair, rank_weight in pairs.items():
+                    if key in self.pruned.get(pair, ()):
+                        continue
                     proofs[pair].append((previous, key, rank_weight * distance_weight * age_weight))
             recent.append((key, position, ranked))
         for pair, observations in proofs.items():

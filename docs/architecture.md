@@ -4,14 +4,16 @@ Adenosine keeps a small working context in front of a persistent local archive. 
 
 | Level | Contents | How it changes |
 | --- | --- | --- |
-| L1 · Current context | Editable focus and a short directory | The agent updates the focus. The store builds the directory on each read. |
-| L2 · Associations and topic state | Learned groups of passages and dated statements with evidence IDs | Cross-turn retrievals and explicit feedback build groups. New statements supersede older values of the same fact. |
+| L1 · Current context | Versioned user context and a short directory | The agent edits the mental model and active topics. The store builds the directory on each read. |
+| L2 · Concepts, associations and facts | Editable concepts, learned groups and dated statements | Agents revise concepts. Cross-turn retrievals and explicit feedback build groups. New statements supersede older values of the same fact. |
 | L3 · Evidence | Exact passages, offsets, speakers, and neighbors | The importer splits a source once, preserving its wording. |
 | L4 · Sources | Host-owned originals or managed snapshots | The host supplies revisions and source locators. |
 
 ## Storage
 
-The authoritative SQLite tables are `memory` for JSON records, `usage` for explicitly submitted requests `retrievals` for conversation turns and `fetches` for individual logged lookups. They can be read without a particular agent, model or SDK. The catalog, reverse references, FTS5 postings and vector rows are disposable. Store operations use transactions. The in-memory variant uses the identical SQLite schema. Missing source fidelity is treated as unknown.
+`Memory` depends on the `MemoryStore` protocol. The SQLite implementations support both dedicated files and [shared host connections](library.md#share-lighthouses-sqlite-database). Shared storage prefixes schema objects with `adenosine_`. Source ownership is independent of where the index lives.
+
+The standalone SQLite tables include `memory` for current records, `revisions` for retained versions of L1 and L2 concepts, `usage` for explicitly submitted requests, `retrievals` for conversation turns and `fetches` for individual logged lookups. They can be read without a particular agent, model or SDK. The catalog, reverse references, FTS5 postings and vector rows are disposable. Store operations use transactions. The in-memory variant uses the identical SQLite schema. Missing source fidelity is treated as unknown.
 
 ## Sources and evidence
 
@@ -27,7 +29,7 @@ Original records and passages cannot be overwritten by an agent. A model-written
 
 ## Learned L2 groups
 
-The [association module](../src/adenosine/associations.py) builds L2 at read time from two independent signals. Both use current public L3 passages and decay over time. No background job, embedding model or LLM is needed.
+The [association module](../src/adenosine/associations.py) builds L2 groups at read time from two independent signals. Both use current public L3 passages and decay over time. No background job, embedding model or LLM is needed.
 
 ### Conversation turns
 
@@ -78,9 +80,9 @@ The `consolidated` table stores completed passage IDs, including those that retu
 
 The state key combines privacy scope, topic, item and fact, with case folded for identity. A newer event date hides older values for that key. Same-date alternatives carry a conflict flag. Use distinct item identifiers for different people who share a name. Topics with more than 12 current lines group by item. Every view is assembled from the dated records at read time.
 
-The focus text is temporary. Replacing it saves no historical transcript. Status and evidence IDs establish dependencies. A superseded link marks the affected line stale. A stale linked focus is replaced in the response by a prompt to check the references. A weekday mismatch is flagged for review. These checks cannot verify arbitrary prose assertions, so a client must consult the cited record for consequential decisions.
+L1 and authored L2 concepts keep versioned bodies, authors, dates and evidence references. Restoring an earlier version creates another revision. Generated directories and association groups are computed separately. Status and evidence IDs establish dependencies. A superseded link marks the affected line stale. A stale linked focus is replaced in the response by a prompt to check the references. A weekday mismatch is flagged for review. These checks cannot verify arbitrary prose assertions, so a client must consult the cited record for consequential decisions.
 
-L1 fits the focus and up to ten topic lines into 500 estimated tokens and 4,000 characters. The default estimate rounds UTF-8 byte count up in groups of four. A host may supply its own token counter. The limit covers visible memory text, excluding tool protocol metadata. Reads and conversation search pages hold up to 4,000 characters. Longer exchange hits can also include a short opening for context. Other search excerpts are limited to 320 characters. The client controls cumulative context and should stop fetching when it has sufficient evidence.
+By default L1 fits the core and up to ten directory lines into 500 estimated tokens and 4,000 characters. The host can configure both limits. The default estimate rounds UTF-8 byte count up in groups of four. A host may supply its own token counter. The limit covers visible memory text, excluding tool protocol metadata. Reads and search pages for exchanges and concepts hold up to 4,000 characters. Longer exchange hits can also include a short opening for context. Other search excerpts are limited to 320 characters. The client controls cumulative context and should stop fetching when it has sufficient evidence.
 
 ## Retrieval and learning
 

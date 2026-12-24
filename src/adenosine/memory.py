@@ -7,8 +7,11 @@ import re
 
 from .associations import AssociationPolicy, Associations, Cluster
 from .records import (ExternalExpansion, ExternalUnit, FetchResult, Page, Record,
-                      day, identifier, label, page, strings, today)
-from .stores import SQLiteStore, metadata
+                      day, identifier, label, metadata, page, strings, today)
+from .storage import MemoryStore
+
+_LATEST = "9999-12-31"
+_CONCEPT_LIMIT = 100_000
 
 
 def estimate_tokens(text: str) -> int:
@@ -41,7 +44,7 @@ def _excerpt(record, terms):
 
 
 def _search_page(record, terms):
-    if not record.turns:
+    if not record.turns and record.kind != "concept":
         return _excerpt(record, terms)
     size = 4000
     if len(record.content) <= size:
@@ -54,9 +57,12 @@ def _search_page(record, terms):
 class Memory:
     """The host, never the tool caller, selects privacy scope and note authority."""
 
-    def __init__(self, store: SQLiteStore, *, private_topic=None, approved_note=None,
+    def __init__(self, store: MemoryStore, *, private_topic=None, approved_note=None,
                  count_tokens=estimate_tokens, author="local-agent", clock=today,
-                 association_policy=AssociationPolicy(), external_adapters=None):
+                 association_policy=AssociationPolicy(), external_adapters=None,
+                 l1_token_budget=500, l1_character_budget=4000):
+        if any(type(budget) is not int or budget < 1 for budget in (l1_token_budget, l1_character_budget)):
+            raise ValueError("Expected positive L1 budgets")
         self._store = store
         self._topic = label(private_topic) if private_topic is not None else None
         self._approved = approved_note
@@ -65,6 +71,8 @@ class Memory:
         self._clock = clock
         self._policy = association_policy
         self._adapters = dict(external_adapters or {})
+        self._l1_tokens = l1_token_budget
+        self._l1_characters = l1_character_budget
 
     def _get(self, ref):
         r = self._store.get(ref)
@@ -74,19 +82,27 @@ class Memory:
 
     def _flags(self, record, until):
         flags = []
-        if not self._store.is_current(record.ref, until):
+        current = self._revision_at(record.ref, until) if record.revision else None
+        if (record.revision and (current is None or current.revision != record.revision)) or (
+                not record.revision and not self._store.is_current(record.ref, until)):
             flags.append("historical")
+        if record.retired:
+            flags.append("retired")
+        visible = [r for ref in record.evidence if (r := self._store.get(ref))
+                   and r.private_topic in (None, record.private_topic)]
         if record.kind == "state":
             if self._store.conflict(record):
                 flags.append("conflict")
-            if not any(self._get(e).quotable for e in record.evidence):
-                flags.append("unconfirmed")
-        if any(not self._store.is_current(e, until) for e in record.evidence):
+        if record.kind in ("state", "concept") and not any(r.quotable for r in visible):
+            flags.append("unconfirmed")
+        if (len(visible) != len(record.evidence)
+                or any(not self._store.is_current(r.ref, until) for r in visible)):
             flags.append("stale")
         if record.kind == "context":
-            for ref in record.evidence:
-                target = self._store.get(ref)
-                if target and target.kind == "state" and set(self._flags(target, until).flags) & {"conflict", "stale", "disputed"}:
+            for target in visible:
+                if (target.kind in ("state", "concept")
+                        and set(self._flags(target, until).flags) & {"conflict", "stale", "disputed"}
+                        and "stale" not in flags):
                     flags.append("stale")
                     break
         if record.kind == "state" and record.evidence:
@@ -94,7 +110,7 @@ class Memory:
             # between free text and an original still requires an agent to check.
             weekdays = set("monday tuesday wednesday thursday friday saturday sunday".split())
             claim = _terms(record.content) & weekdays
-            cited = _terms(" ".join(self._get(e).content for e in record.evidence)) & weekdays
+            cited = _terms(" ".join(r.content for r in visible)) & weekdays
             if claim and cited and not claim.intersection(cited):
                 flags.append("disputed")
         return replace(record, flags=tuple(flags))
@@ -108,6 +124,7 @@ class Memory:
 
     def _layer_two(self, as_of, until, history):
         lines = [group.summary() for group in self.clusters(as_of=as_of)]
+        lines.extend(self._concept_lines(self._topic, until, history))
         seen = set()
         for state in self._store.states(self._topic, until=until, history=history):
             topic = state.topics[0]
@@ -116,6 +133,12 @@ class Memory:
                 lines.append(f"[topic:{topic}] " + self._line(state, until, short=True))
         return Record("L2", "\n".join(lines), "directory", author="system",
                       private_topic=self._topic)
+
+    def _concept_lines(self, private, until, history=False):
+        for record in self._store.concepts(private, until=until, history=history):
+            flags = self._flags(record, until).flags
+            status = f" ({', '.join(flags)})" if flags else ""
+            yield f"[{record.ref}] {record.title}{status}"
 
     def _line(self, r, until, short=False):
         r = self._flags(r, until)
@@ -126,25 +149,28 @@ class Memory:
         links = "" if short else " ".join(f"[{e}]" for e in r.evidence)
         return f"{r.date} · {r.item} · {r.fact} — {note}{flags} [{r.ref}] {links}".strip()
 
+    def _within_l1_budget(self, content):
+        return len(content) <= self._l1_characters and self._count(content) <= self._l1_tokens
+
     def _context(self):
         r = self._store.get("L1") or Record("L1", "", "context", author="system")
         if r.evidence:
-            r = self._flags(r, "9999-12-31")
+            r = self._flags(r, _LATEST)
             if "stale" in r.flags:
                 r = replace(r, content="Linked context changed. Check the referenced records.")
         # Keep focus text separate so agents cannot accidentally save generated lines.
-        if self._count(r.content) > 500 or len(r.content) > 4000:
+        if not self._within_l1_budget(r.content):
             raise ValueError("Stored focus exceeds this client's L1 budget")
         associations = self._associations()
         groups = (group.summary() for group in associations.clusters())
         topics = self._topic_lines(associations)
         lines = []
-        for pair in zip_longest(groups, topics):
+        for pair in zip_longest(groups, topics, self._concept_lines(None, _LATEST)):
             for line in pair:
                 if not line:
                     continue
                 combined = "\n".join([r.content, *lines, line])
-                if len(combined) <= 4000 and self._count(combined) <= 500:
+                if self._within_l1_budget(combined):
                     lines.append(line)
                     if len(lines) == 10:
                         return r, tuple(lines)
@@ -192,11 +218,14 @@ class Memory:
 
     def read(self, ref="L1", *, offset=0, as_of=None, history=False):
         """Open L1, the L2 directory, a cluster, a topic, usage, links or an exact ID."""
-        until = day(as_of) if as_of else "9999-12-31"
+        until = day(as_of) if as_of else _LATEST
         label(ref, 256)
         if ref == "L1":
             if as_of or history:
-                raise ValueError("L1 is ephemeral. Request a topic or search by date.")
+                record = self._revision_at(ref, until)
+                if record is None:
+                    raise KeyError(ref)
+                return page(self._flags(record, until), offset)
             record, lines = self._context()
             return replace(page(record, offset), directory=lines)
         if ref == "L2":
@@ -221,10 +250,41 @@ class Memory:
             record = Record(ref, json.dumps(links), "connections", author="system")
         else:
             record = self._get(ref)
+            if record.kind == "concept":
+                record = self._revision_at(ref, until)
+                if record is None or (record.retired and not history):
+                    raise KeyError(ref)
             if as_of and record.date and record.date > until:
                 raise KeyError(ref)
             record = self._flags(record, until)
         return page(record, offset)
+
+    def _revision_at(self, ref, until):
+        if until == _LATEST:
+            return self._store.get(ref)
+        return next(iter(self._store.revisions(ref, self._topic, until=until)), None)
+
+    def revision_history(self, ref):
+        """Return retained revisions newest first, within the session's scope."""
+        label(ref, 256)
+        records = tuple(self._store.revisions(ref, self._topic))
+        if not records:
+            raise KeyError(ref)
+        return tuple(self._flags(record, _LATEST) for record in records)
+
+    def read_revision(self, ref, revision, *, offset=0):
+        """Open an exact retained revision, including retired concepts."""
+        record = self._get_revision(ref, revision)
+        return page(self._flags(record, _LATEST), offset)
+
+    def _get_revision(self, ref, revision):
+        label(ref, 256)
+        if type(revision) is not int or revision < 1:
+            raise ValueError("Expected a positive revision")
+        record = next(iter(self._store.revisions(ref, self._topic, revision=revision)), None)
+        if record is None:
+            raise KeyError(ref)
+        return record
 
     def expand(self, exchange_id, before=2, after=2, *, fetch_id=None) -> list[Page]:
         """Read the anchor and adjacent exchanges from the same source revision."""
@@ -242,7 +302,7 @@ class Memory:
             now = day(self._clock())
             if any(not self._store.is_current(r.ref, now) for r in records):
                 raise ValueError("Cannot record a historical expansion")
-            self._store._remember_expansion(label(fetch_id, 256), dict(
+            self._store.remember_expansion(label(fetch_id, 256), dict(
                 anchor=anchor.ref, before=before, after=after, timestamp=_timestamp(now),
                 refs=[r.ref for r in records], tokens=sum(self._count(p.record.content) for p in pages)))
         return pages
@@ -310,13 +370,14 @@ class Memory:
             if self._get(ref).kind != "passage" or not self._store.is_current(ref, when):
                 raise ValueError("Expected current public passages")
         timestamp = _timestamp(when)
-        return self._store._remember_retrieval(conversation_id, turn_id, timestamp, prompt, direct)
+        return self._store.remember_retrieval(conversation_id, turn_id, timestamp, prompt, direct)
 
     def _record_use(self, content, looked_up, helpful):
         if self._topic:
             raise PermissionError("Private requests cannot be recorded")
         question = label(content, 1000)
-        looked_up, helpful = strings(looked_up, 40), strings(helpful, 12)
+        looked_up = strings(looked_up, 40, label_maximum=256)
+        helpful = strings(helpful, 12, label_maximum=256)
         if not set(helpful).issubset(looked_up):
             raise ValueError("Only opened results can be marked helpful")
         for target in looked_up:
@@ -329,44 +390,114 @@ class Memory:
                                      "looked_up": looked_up, "helpful": helpful,
                                      "author": self._author})
 
+    def _write_context(self, content, when, evidence, expected_revision):
+        if self._topic:
+            raise PermissionError("Use a public session for shared context")
+        if not self._within_l1_budget(content):
+            raise ValueError(f"Shorten L1 to {self._l1_tokens} tokens and {self._l1_characters} characters")
+        with self._store.transaction():
+            linked = list(evidence)
+            for key in re.findall(r"\[([^\]\r\n]{1,256})\]", content):
+                if self._store.get(key) or key.startswith(("ev:", "src:", "state:")):
+                    linked.append(key)
+            links = strings(tuple(dict.fromkeys(linked)), label_maximum=256)
+            for key in links:
+                target = self._get(key)
+                if target.kind in ("context", "note") or target.retired:
+                    raise ValueError("Link to stable records")
+            record = Record("L1", content, "context", date=when, author=self._author,
+                            fidelity="model", evidence=links)
+            self._store.append_revision(record, expected_revision=expected_revision)
+        return record.ref
+
+    def _source_evidence(self, evidence, when):
+        for key in evidence:
+            target = self._get(key)
+            if target.kind == "source" and target.external:
+                raise ValueError("Cite the indexed passage instead of external source metadata")
+            if target.kind not in ("passage", "source", "summary"):
+                raise ValueError("Cite an original or passage")
+            if target.date and target.date > when:
+                raise ValueError("Evidence postdates this statement")
+
+    @staticmethod
+    def _concept_ref(ref):
+        if (label(ref, 256) != ref or ref in ("L1", "L2", "state", "use")
+                or ref.startswith(("cluster:", "state:", "topic:", "links:", "use:",
+                                   "retrieval:", "fetch:", "ev:", "src:"))):
+            raise ValueError("Expected a nonreserved concept ID")
+        return ref
+
+    def write_concept(self, ref, title, content, *, evidence=(), date=None, expected_revision=None):
+        """Create or edit a concept by stable ID in the session's exact scope."""
+        ref = self._concept_ref(ref)
+        title = label(title, 240)
+        if not isinstance(content, str) or not content.strip() or len(content) > _CONCEPT_LIMIT:
+            raise ValueError(f"Expected concept text of up to {_CONCEPT_LIMIT} characters")
+        evidence = strings(evidence, label_maximum=256)
+        when = day(date or self._clock())
+        with self._store.transaction():
+            current = self._store.get(ref)
+            if current and (current.kind != "concept" or current.private_topic != self._topic):
+                raise KeyError(ref)
+            if current and current.retired:
+                raise ValueError("Restore the retired concept before editing")
+            self._source_evidence(evidence, when)
+            record = Record(ref, content, "concept", date=when, private_topic=self._topic,
+                            author=self._author, title=title, fidelity="model", evidence=evidence)
+            record = self._store.append_revision(record, expected_revision=expected_revision)
+        return self._flags(record, _LATEST)
+
+    def retire_concept(self, ref, *, date=None, expected_revision=None):
+        """Retire an active concept and retain its history."""
+        self._concept_ref(ref)
+        when = day(date or self._clock())
+        with self._store.transaction():
+            current = self._get(ref)
+            if current.kind != "concept" or current.private_topic != self._topic:
+                raise KeyError(ref)
+            if current.retired:
+                raise ValueError("Concept is already retired")
+            record = replace(current, retired=True, date=when, author=self._author)
+            record = self._store.append_revision(record, expected_revision=expected_revision)
+        return self._flags(record, _LATEST)
+
+    def restore_revision(self, ref, revision, *, date=None, expected_revision=None):
+        """Append a previous snapshot as a new active revision."""
+        when = day(date or self._clock())
+        with self._store.transaction():
+            saved = self._get_revision(ref, revision)
+            if saved.kind == "context":
+                if self._topic:
+                    raise PermissionError("Use a public session for shared context")
+                if not self._within_l1_budget(saved.content):
+                    raise ValueError("Revision exceeds this client's L1 budget")
+            elif saved.private_topic != self._topic:
+                raise KeyError(ref)
+            record = replace(saved, retired=None, date=when, author=self._author)
+            record = self._store.append_revision(record, expected_revision=expected_revision)
+        return self._flags(record, _LATEST)
+
     def write(self, ref, content, *, topic=None, item=None, fact=None, date=None,
-              evidence=(), looked_up=(), helpful=()):
+              evidence=(), looked_up=(), helpful=(), expected_revision=None):
         """L1, state, use, or a single host-approved durable note."""
         label(ref)
         if not isinstance(content, str):
             raise TypeError("Expected text")
+        if expected_revision is not None and ref != "L1":
+            raise ValueError("Revision guards apply to L1 and concepts")
         if ref == "use":
             return self._record_use(content, looked_up, helpful)
-        evidence = strings(evidence)
+        evidence = strings(evidence, label_maximum=256 if ref == "L1" else 120)
         when = day(date or self._clock())
         if ref == "L1":
-            if self._topic:
-                raise PermissionError("Use a public session for shared context")
-            if len(content) > 4000 or self._count(content) > 500:
-                raise ValueError("Shorten L1 to 500 tokens and 4000 characters")
-            linked = list(evidence)
-            for key in re.findall(r"\[([^\]\r\n]{1,120})\]", content):
-                if self._store.get(key) or key.startswith(("ev:", "src:", "state:")):
-                    linked.append(key)
-            evidence = strings(tuple(dict.fromkeys(linked)))
-            for key in evidence:
-                if self._get(key).kind in ("context", "note"):
-                    raise ValueError("Link to stable records")
-            record = Record("L1", content, "context", date=when, author=self._author,
-                            fidelity="model", evidence=evidence)
+            return self._write_context(content, when, evidence, expected_revision)
         elif ref == "L2" or ref.startswith("cluster:"):
             raise PermissionError("L2 and cluster views are generated from evidence and feedback")
         elif ref == "state":
             if not evidence and self._approved != "state":
                 raise PermissionError("An uncited line needs explicit approval")
-            for key in evidence:
-                passage = self._get(key)
-                if passage.kind == "source" and passage.external:
-                    raise ValueError("Cite the indexed passage instead of external source metadata")
-                if passage.kind not in ("passage", "source", "summary"):
-                    raise ValueError("Cite an original or passage")
-                if passage.date and passage.date > when:
-                    raise ValueError("Evidence postdates this statement")
+            self._source_evidence(evidence, when)
             record = Record(identifier("state"), label(content, 600), "state",
                             date=when, author=self._author, private_topic=self._topic,
                             fidelity="model", topics=(label(topic),), item=label(item),
@@ -437,7 +568,7 @@ class Memory:
             "phrase": .40 * (query.casefold() in body),
             "original": .12 * (record.kind in ("passage", "source")),
             "verbatim": .12 * record.quotable,
-            "state": .08 * (record.kind == "state"),
+            "state": .08 * (record.kind in ("state", "concept")),
         }
 
     def search(self, query, limit=5, *, as_of=None, history=False, kind=None,
@@ -453,7 +584,7 @@ class Memory:
         original = query if prompt is None else prompt
         if type(limit) is not int or not 1 <= limit <= 20:
             raise ValueError("Expected a limit from 1 to 20")
-        if kind not in (None, "cluster", "state", "note", "passage", "source", "summary"):
+        if kind not in (None, "cluster", "concept", "state", "note", "passage", "source", "summary"):
             raise ValueError("Unknown record type")
         query = label(query, 500)
         until = day(as_of) if as_of else "9999-12-31"
@@ -464,7 +595,10 @@ class Memory:
             return self._cluster_search(query, terms, limit, as_of)
         # Stable IDs resolve directly, including intentionally historical references.
         exact = self._store.get(query)
+        if exact and exact.kind == "concept":
+            exact = self._revision_at(query, until)
         if (exact and exact.kind != "context" and exact.private_topic in (None, self._topic)
+                and (history or not exact.retired)
                 and not (exact.kind == "note" and self._store.has_retired_evidence(exact.ref))
                 and (not kind or kind == exact.kind) and (exact.date or "") <= until):
             result = [_search_page(self._flags(exact, until), terms)]
@@ -496,6 +630,15 @@ class Memory:
             hit = _search_page(record, terms)
             parts = self._score_parts(query, terms, record, hit, lexical, similarity)
             ranking.append((sum(parts.values()), record.date or "", ref, hit))
+        includes_concepts = kind in (None, "concept") or (isinstance(kind, tuple) and "concept" in kind)
+        if (until != _LATEST or history) and includes_concepts:
+            for record in self._store.concepts(self._topic, until=until, history=history,
+                                               superseded_only=not history):
+                if record.ref in scores or not terms.intersection(_terms(metadata(record) + " " + record.content)):
+                    continue
+                hit = _search_page(record, terms)
+                parts = self._score_parts(query, terms, record, hit, 0., 0.)
+                ranking.append((sum(parts.values()), record.date or "", record.ref, hit))
         ranking.sort(key=lambda hit: hit[2])
         ranking.sort(key=lambda hit: hit[:2], reverse=True)
         return ranking
@@ -524,13 +667,15 @@ class Memory:
                      options=dict(semantic=semantic, associations=associations, intent=intent),
                      limit=limit, direct=[], states=[], associations=[], intent=[], delivered=[], expansions=[])
         exact = self._store.get(query)
-        if exact and (exact.kind not in ("passage", "state", "summary")
+        if exact and exact.kind == "concept":
+            exact = self._revision_at(query, now)
+        if exact and (exact.kind not in ("passage", "state", "summary", "concept")
                       or exact.private_topic not in (None, self._topic)
-                      or not self._store.is_current(query, now)):
+                      or exact.retired or not self._store.is_current(query, now)):
             exact = None
         # Independently rank each layer so a common L3 term cannot crowd L2
         # out of the candidate pool. Only direct L3 matches become observations.
-        for kind in ("passage", ("state", "summary")):
+        for kind in ("passage", ("state", "summary", "concept")):
             direct = kind == "passage"
             lane = event["direct" if direct else "states"]
             if exact:
@@ -538,21 +683,28 @@ class Memory:
             else:
                 ranking = self._rank(query, terms, now, False, kind, semantic, fetch=True)
             for score, _, ref, hit in ranking:
+                record = hit.record
+                reason = "direct" if direct else "state"
                 if not direct:
-                    record = hit.record
                     evidence = record.evidence or ((record.source,) if record.source else ())
-                    if not evidence or any(not self._store.is_current(e, now)
-                                           or self._get(e).private_topic != record.private_topic
-                                           for e in evidence):
+                    concept = record.kind == "concept"
+                    if not evidence and not concept:
                         continue
                     flags = self._flags(record, now).flags
-                    if "disputed" in flags:
+                    if set(flags) & {"stale", "disputed"} or any(not self._store.is_current(e, now) for e in evidence):
+                        continue
+                    if not concept and any(self._get(e).private_topic != record.private_topic for e in evidence):
                         continue
                     # Neutralize search's original/verbatim bias for grounded
                     # syntheses. A conflict never earns a synthesis preference.
-                    if "conflict" not in flags and not exact:
+                    if evidence and "conflict" not in flags and not exact:
                         score += .16 if record.kind == "state" else .24
-                lane.append(dict(ref=ref, score=score, reason="direct" if direct else "state"))
+                    if concept:
+                        reason = "concept"
+                candidate = dict(ref=ref, score=score, reason=reason)
+                if record.revision is not None:
+                    candidate["revision"] = record.revision
+                lane.append(candidate)
                 if len(lane) >= limit:
                     break
         if associations and not self._topic and event["direct"]:
@@ -570,7 +722,7 @@ class Memory:
         if turn and not self._topic:
             key = identifier("fetch") if fetch_id is None else label(fetch_id, 256)
             event.update(conversation_id=turn[0], turn_id=turn[1], tokens=tokens)
-            self._store._remember_fetch(key, event)
+            self._store.remember_fetch(key, event)
         return FetchResult(tuple(hits), tokens, token_budget, key)
 
     def _intent(self, terms, original, now, turn):
@@ -593,7 +745,7 @@ class Memory:
         # Stable ties prefer current syntheses, then linked evidence, then
         # direct matches. Never sum votes from overlapping retrieval paths.
         candidates = event["states"] + event["associations"] + event["direct"] + event["intent"]
-        seen, texts = set(), set()
+        seen, texts, represented, concept_citations = set(), set(), set(), set()
         selected = []
         ranked = sorted(candidates, key=lambda m: m["score"], reverse=True)
         direct = {hit["ref"] for hit in event["direct"]}
@@ -602,7 +754,7 @@ class Memory:
         if len(direct) >= 3 and all(c["reason"] == "direct" for c in ranked[:3]):
             threshold = .6 * event["direct"][0]["score"]
             for i, candidate in enumerate(ranked[3:], 3):
-                if candidate["score"] < threshold or candidate["reason"] == "state":
+                if candidate["score"] < threshold or candidate["reason"] in ("state", "concept"):
                     break
                 if candidate["ref"] not in direct and "proofs" in candidate:
                     ranked.insert(2, ranked.pop(i))
@@ -610,15 +762,26 @@ class Memory:
         for candidate in ranked:
             if candidate["ref"] in seen:
                 continue
-            record = self._get(candidate["ref"])
+            if (revision := candidate.get("revision")) is not None:
+                record = self._get_revision(candidate["ref"], revision)
+            else:
+                record = self._get(candidate["ref"])
+            if (record.source in concept_citations
+                    or (record.kind == "concept" and represented.intersection(record.evidence))):
+                continue
             text = record.content.strip().casefold()
             if text in texts:
                 continue
             selected.append((candidate, record))
             texts.add(text)
             seen.add(record.ref)
-            if candidate["reason"] == "state":
+            represented.add(record.ref)
+            if record.source:
+                represented.add(record.source)
+            if candidate["reason"] in ("state", "concept"):
                 seen.update(record.evidence)
+            if record.kind == "concept":
+                concept_citations.update(record.evidence)
             if len(selected) == event["limit"]:
                 break
 

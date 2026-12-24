@@ -1,10 +1,19 @@
 """Trusted indexing and optional snapshot capture from a Lighthouse TranscriptStore."""
+from collections.abc import Mapping
+from typing import Any, Protocol
+
 from .records import ExternalExpansion, ExternalSource
-from .stores import SQLiteStore
+from .storage import ExternalIndexStore, SnapshotStore
+from .stores import LighthouseStore as LighthouseStore
 from .units import transcript_units
 
 
-def ingest_transcript(store: SQLiteStore, transcripts, transcript_id: str, *,
+class TranscriptReader(Protocol):
+    def read(self, transcript_id: str, /, *, offset: int,
+             revision: int | None) -> Mapping[str, Any]: ...
+
+
+def ingest_transcript(store: SnapshotStore, transcripts: TranscriptReader, transcript_id: str, *,
                       author: str, fidelity: str, private_topic: str | None = None,
                       date: str | None = None, revision: int | None = None,
                       replaces: str | None = None) -> str:
@@ -54,7 +63,7 @@ def _read_transcript(transcripts, transcript_id, revision):
     return first, "".join(chunks)
 
 
-def index_transcript(store, transcripts, transcript_id, *, author, fidelity,
+def index_transcript(store: ExternalIndexStore, transcripts: TranscriptReader, transcript_id, *, author, fidelity,
                      private_topic=None, revision=None, expected_revision=None):
     """Reconcile a complete Lighthouse revision without storing the L4 transcript."""
     first, text = _read_transcript(transcripts, transcript_id, revision)
@@ -71,7 +80,7 @@ def index_transcript(store, transcripts, transcript_id, *, author, fidelity,
 class TranscriptAdapter:
     """Resolve a pinned window through a host-authorized Lighthouse reader."""
 
-    def __init__(self, transcripts, *, private_topic=None):
+    def __init__(self, transcripts: TranscriptReader, *, private_topic=None):
         self.transcripts = transcripts
         self.private_topic = private_topic
 

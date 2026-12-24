@@ -17,9 +17,9 @@ Adenosine is a local memory system designed to give AI agents a shared, evolving
 
 ## Retrieving memory
 
-The host supplies L1 separately. Use `fetch` for ranked, budgeted context. It combines direct L3 matches, current L2 facts, one hop through learned links and evidence recalled for similar past prompts. Each hit explains how it was found. Use `search` to inspect direct matches or history and `read` to follow citations back to L4.
+The host supplies L1 separately. Use `fetch` for ranked, budgeted context. It combines direct L3 matches, current L2 concepts and facts, one hop through learned links and evidence recalled for similar past prompts. Each hit explains how it was found. Use `search` to inspect direct matches or history and `read` to follow citations back to L4.
 
-Python and CLI hosts can [record fetches](docs/library.md#fetch-and-log-a-turn) by passing conversation and turn IDs. Only direct L3 hits teach new links. MCP fetch is read-only. L1 currently combines editable focus text with a generated directory. [Fact extraction](examples/consolidate.py) is available today. Periodic synthesis of groups and revision of L1 remain planned.
+Python and CLI hosts can [record fetches](docs/library.md#fetch-and-log-a-turn) by passing conversation and turn IDs. Only direct L3 hits teach new links. MCP fetch is read-only. L1 core context and authored L2 concepts share [revision history and restore](docs/library.md#edit-core-context-and-concepts). [Fact extraction](examples/consolidate.py) is available today. Automated sleep cycles remain planned.
 
 ## Quickstart
 
@@ -36,6 +36,8 @@ Both examples run in memory. The second compares direct and associative recall f
 The CLI defaults to `local/archives/memory.db`. SQLite provides keyword search. [Optional local MiniLM embeddings](docs/setup.md#download-optional-semantic-weights-minilm) add semantic search. Use `--lexical` to skip embeddings.
 
 ## Connect a source
+
+Use a standalone SQLite archive or [share Lighthouse’s existing SQLite connection](docs/library.md#share-lighthouses-sqlite-database) with isolated Adenosine tables.
 
 [Incremental indexing](docs/library.md#index-an-external-source) lets Lighthouse or another host keep the originals. Send a new exchange or reconcile a complete document. Unchanged units keep their L3 IDs and learned links.
 

@@ -255,8 +255,8 @@ class Lab:
                      "_layer_two", "_topic_view", "_suggest", "_cluster_search", "_record_use",
                      "_score_parts", "_get"):
             t.wrap(self.memory, name, "memory")
-        for name in ("get", "put", "ingest", "evidence", "remember", "uses", "_remember_retrieval",
-                     "_remember_fetch", "_remember_expansion", "is_current",
+        for name in ("get", "put", "ingest", "evidence", "remember", "uses", "remember_retrieval",
+                     "remember_fetch", "remember_expansion", "is_current",
                      "states_on", "conflict", "states", "candidates", "_save", "_embed", "_index"):
             t.wrap(self.store, name, "store")
 

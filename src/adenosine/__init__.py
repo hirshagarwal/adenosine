@@ -4,10 +4,12 @@ from .memory import Memory, estimate_tokens
 from .records import (ExternalExpansion, ExternalReference, ExternalSource, ExternalUnit,
                       FetchResult, Page, Record, Turn)
 from .semantics import MiniLM
-from .stores import InMemoryStore, SQLiteStore
+from .storage import MemoryStore
+from .stores import InMemoryStore, LighthouseStore, SQLiteStore
 
 __all__ = [
     "ExternalExpansion", "ExternalReference", "ExternalSource", "ExternalUnit",
-    "FetchResult", "InMemoryStore", "Memory", "MiniLM", "Page", "Record", "SQLiteStore", "Turn",
+    "FetchResult", "InMemoryStore", "LighthouseStore", "Memory", "MemoryStore",
+    "MiniLM", "Page", "Record", "SQLiteStore", "Turn",
     "AssociationPolicy", "Cluster", "estimate_tokens",
 ]

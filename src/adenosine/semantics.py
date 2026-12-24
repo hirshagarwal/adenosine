@@ -29,7 +29,7 @@ class MiniLM:
         return (hidden * mask[:, :, None]).sum(axis=1)
 
     def encode(self, texts, *, exchanges=()):
-        """Pool all token windows of an exchange into one searchable L3 vector."""
+        """Pool all token windows for selected long texts."""
         np = self.np
         batch = self.tokenizer.encode_batch(texts)
         sums = self._token_sums(batch)

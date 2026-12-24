@@ -24,7 +24,10 @@ class StdioTests(unittest.TestCase):
                 async with ClientSession(reader, sender) as client:
                     await client.initialize()
                     tools = await client.list_tools()
-                    self.assertEqual({t.name for t in tools.tools}, {"read", "write", "search", "fetch"})
+                    self.assertEqual({t.name for t in tools.tools}, {
+                        "read", "write", "search", "fetch", "revision_history", "write_concept",
+                        "restore_revision", "retire_concept",
+                    })
 
                     async def call(tool, **kwargs):
                         response = await client.call_tool(tool, kwargs)
@@ -35,13 +38,16 @@ class StdioTests(unittest.TestCase):
                         await call("write", ref="L1", content="Prepare the brief")
                         await call("write", ref="state", content="Friday", topic="work",
                                    item="brief", fact="deadline", evidence=[citation])
+                        created = await call("write_concept", ref="projects/job.md", title="Job",
+                                             content="First interview", evidence=[citation])
+                        self.assertEqual(created["revision"], 1)
                         denied = await client.call_tool("write", {"ref": "note", "content": "test"})
                         self.assertTrue(denied.isError)
                     else:
                         current = await call("read")
                         self.assertEqual(current["record"]["author"], "alpha")
                         self.assertEqual(current["record"]["content"], "Prepare the brief")
-                        self.assertIn("Friday", current["directory"][0])
+                        self.assertIn("Friday", " ".join(current["directory"]))
                         found = await call("search", query="Friday", kind="passage")
                         self.assertEqual(found["direct"][0]["record"]["ref"], citation)
                         self.assertIsNone(found["suggestion"])
@@ -53,7 +59,23 @@ class StdioTests(unittest.TestCase):
                         self.assertTrue(original["record"]["quotable"])
                         await call("write", ref="use", content="Which deadline?",
                                    looked_up=[citation], helpful=[citation])
-                        await call("write", ref="L1", content="Ready to review")
+                        await call("write", ref="L1", content="Ready to review", expected_revision=1)
+                        original = await call("read", ref="L1", revision=1)
+                        self.assertEqual(original["record"]["content"], "Prepare the brief")
+                        ref = "projects/job.md"
+                        changed = await call("write_concept", ref=ref, title="Job", content="Second interview",
+                                             expected_revision=1)
+                        self.assertEqual(changed["revision"], 2)
+                        stale = await client.call_tool("write_concept", dict(ref=ref, title="Job",
+                                                       content="Overwritten", expected_revision=1))
+                        self.assertTrue(stale.isError)
+                        await call("retire_concept", ref=ref, expected_revision=2)
+                        await call("restore_revision", ref=ref, revision=1, expected_revision=3)
+                        history = await call("revision_history", ref=ref, limit=2)
+                        self.assertEqual(history["next_offset"], 2)
+                        self.assertEqual([v["revision"] for v in history["revisions"]], [4, 3])
+                        self.assertTrue(history["revisions"][1]["retired"])
+                        self.assertEqual((await call("read", ref=ref))["record"]["content"], "First interview")
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "mcp.db"

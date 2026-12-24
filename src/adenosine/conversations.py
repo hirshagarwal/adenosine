@@ -2,6 +2,7 @@
 import json
 
 from .records import Turn, day, label
+from .storage import ConversationStore
 
 
 def conversations(stream):
@@ -92,16 +93,9 @@ def _snapshot(chat):
     return snapshot, turns
 
 
-def import_conversations(store, stream, *, private_topic=None):
-    """Commit each new snapshot through SQLiteStore.ingest. Resume by scoped origin."""
-    existing = {}
-    for ref, origin in store.db.execute("""
-        SELECT m.ref, json_extract(m.data, '$.origin')
-        FROM catalog c JOIN memory m ON c.ref=m.ref
-        WHERE c.kind='source' AND c.privacy IS ? AND c.replaces IS NULL
-          AND json_extract(m.data, '$.origin') GLOB 'claude:*'
-        """, (private_topic,)):
-        existing[origin] = ref
+def import_conversations(store: ConversationStore, stream, *, private_topic=None):
+    """Ingest each new snapshot and resume by scoped origin."""
+    existing = dict(store.source_refs_by_origin("claude:", private_topic=private_topic))
 
     counts = dict(total=0, imported=0, unchanged=0, changed=0, nonlinear=0, empty=0, invalid=0)
     for chat in conversations(stream):

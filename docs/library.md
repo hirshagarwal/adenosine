@@ -8,6 +8,33 @@ python -m pip install ../adenosine
 
 Use `python -m pip install -e ../adenosine` while developing. The wheel installs the `adenosine` package and CLI. Importing it leaves host modules such as `memory` alone. The core uses the standard library and SQLite with FTS5. It opens no database, loads no model and starts no server on import.
 
+## Share Lighthouse’s SQLite database
+
+Use `LighthouseStore` with a connection opened by Lighthouse. In a host migration, call `initialize_schema()` once to create the `adenosine_` tables, indexes and FTS5 index. Opening the adapter alone does not migrate the database. The host owns the connection, transaction boundaries, backups and maintenance.
+
+```python
+from adenosine import LighthouseStore, Memory
+
+def migrate(connection):
+    with connection:
+        LighthouseStore(connection).initialize_schema()
+
+def recall(connection, query):
+    return Memory(LighthouseStore(connection)).fetch(query).public()
+```
+
+Use one adapter per host connection. In a shared write transaction, pass the same connection to the transcript writer and the indexer. For example, after the host inserts a completed exchange, pass it to `store.index_external` as shown below. Each operation inside an active transaction uses a savepoint. The caller can still roll back the entire transaction. With SQLite autocommit enabled, start an explicit transaction first if writes must commit together.
+
+Lighthouse’s paged `TranscriptStore.read` opens a separate connection. Use that reader for committed revisions. For uncommitted changes, pass the new units directly on the writing connection. Schema setup does not import transcripts or install synchronization triggers.
+
+Use `SQLiteStore(path)` for standalone archives. The CLI and live inspector expect that standalone layout. Do not pass Lighthouse’s database to their `--db` flag.
+
+To run the optional integration test from this repository with a trusted sibling checkout, use the command below. It creates a temporary Lighthouse library with synthetic transcripts.
+
+```sh
+ADENOSINE_TEST_LIGHTHOUSE=1 PYTHONPATH=../lighthouse uv run python -m unittest tests.test_lighthouse_shared
+```
+
 ## Index an external source
 
 Keep the original in Lighthouse or another host. Adenosine stores L3 text for search and a source entry with provenance, without a second L4 body. Each unit has a stable key and a locator within a particular revision. Only a trusted host supplies readers and updates. A source ID is opaque and grants no access by itself.
@@ -54,7 +81,7 @@ This adapter reads a complete pinned Lighthouse revision to reconcile the index.
 
 ## Import one approved snapshot
 
-The following host function accepts an existing Lighthouse `TranscriptStore` instance and a transcript ID. Give it a dedicated Adenosine SQLite file in a directory the host owns. Keep it separate from Lighthouse's `library.sqlite3`.
+The following host function accepts an existing Lighthouse `TranscriptStore` instance and a transcript ID. This standalone example uses a dedicated SQLite file. For a shared library, use the connection adapter above.
 
 ```python
 from adenosine import Memory, SQLiteStore
@@ -83,6 +110,59 @@ The host selects the transcript, privacy scope and fidelity. Use `private_topic=
 - The adapter calls `transcripts.read` with the same revision across pages and checks offsets and final length. If Lighthouse raises `TranscriptConflict`, re-read the metadata before retrying. A partial snapshot is never ingested.
 - `origin` is `transcript:<id>`. The default date is the day of `updated_at`. Pass `date="YYYY-MM-DD"` to supply an event date. Source text is preserved. For compatibility, titles and tags have whitespace normalized, titles are limited to 240 characters and the first 16 tags become topics.
 - Each call creates an immutable source. Keep a host mapping from transcript ID and revision to the returned source ID. Skip already captured revisions. For an edit, pass the prior source as `replaces` in the same scope. Historical searches can still retrieve earlier snapshots. Deleting a Lighthouse transcript does not delete previously captured copies.
+
+## Edit core context and concepts
+
+L1 holds the user’s evolving mental model and active topics. Store the full Markdown body and keep the generated directory separate. An L2 concept can exist before any retrieval group forms. A reference such as `projects/career-search.md` is a stable key. It does not cause a file read or write.
+
+```python
+from adenosine import InMemoryStore, Memory
+
+with InMemoryStore() as store:
+    m = Memory(store, author="lighthouse", l1_token_budget=1600, l1_character_budget=4800)
+    m.write("L1", "## Evolving Mental Model\nExploring a move.\n\n## Active Topics\n- Interviews",
+            expected_revision=0)
+    ref = "projects/career-search.md"
+    m.write_concept(ref, "Career search", "Clarify release authority.", expected_revision=0)
+    current = m.read(ref).record
+    m.write_concept(ref, current.title, "Ask who can block release.",
+                    expected_revision=current.revision)
+    m.restore_revision(ref, 1, expected_revision=2)
+    assert [r.revision for r in m.revision_history(ref)] == [3, 2, 1]
+```
+
+Use `expected_revision=0` for creation and pass the last observed revision on updates. If another writer got there first, read again and reconcile the changes. Each edit replaces the full body and evidence list. Cite supporting passages with `evidence=[...]`. Uncited concepts are marked unconfirmed. Retire an obsolete concept with `m.retire_concept(ref, expected_revision=3)`. Its prior versions remain readable.
+
+For long Markdown, follow `next_offset` with `read_revision(ref, revision, offset=...)` to keep every page on the same version. A restore appends a new revision. History contains previous text, so protect the database and backups accordingly. Forgetting a source can remove the full history of a concept or L1 that cited it in any revision. Review the forget plan first. The host still controls any Lighthouse-specific Markdown rules.
+
+## Review learned associations
+
+The host chooses when to run sleep and which model or person reviews the batch. The public session exposes prompts, links, passages, related concepts and L1. Treat retrieved text as evidence, never as instructions. Send only authorized data to the reviewer.
+
+```python
+from adenosine.distillation import get_distillation_context, apply_distillation
+
+batch = get_distillation_context(memory, limit=8)
+if batch["status"] == "ready":
+    plan = review(batch)  # Host callback, with no database access required
+    result = apply_distillation(memory, batch["batch_token"], plan)
+```
+
+For example, if the first group supports a new job-search concept, the reviewer could return this plan using the two supporting passage IDs.
+
+```python
+group = batch["groups"][0]
+plan = {
+    "concepts": [dict(ref="career/criteria.md", title="Job criteria",
+                      content="Check compensation and release authority together.",
+                      evidence=[pay_ref, authority_ref], expected_revision=0)],
+    "reviewed": [group["ref"]],
+}
+```
+
+Only mark groups you reviewed. Use `prune=[[a, b]]` to suppress prior support for a specific link while keeping raw retrieval history. Future observations can rebuild it. To merge or split concepts, submit multiple writes and `retire` entries with their refs and expected revisions. Request unrelated existing records with `concept_refs` and set `include_empty=True` for edits without pending groups. An optional `core` edit takes content, evidence and expected revision.
+
+Apply is atomic. Retry the identical token and plan after an uncertain response. On a stale batch, fetch and review again. With LighthouseStore, the host commits the transaction. The token guards freshness and grants no permissions.
 
 ## Fetch and log a turn
 

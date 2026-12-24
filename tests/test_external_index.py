@@ -171,3 +171,16 @@ class ExternalIndexTest(unittest.TestCase):
             ExternalUnit("a", "m1", "abc", [Turn("Human", 1, 4)])
         with self.assertRaises(ValueError):
             ExternalUnit("a", "m1", "abc", [Turn("Human", 0, 2), Turn("Assistant", 1, 3)])
+
+    def test_existing_fts_rows_are_mapped_on_open(self):
+        source = self.store.ingest("Managed quartz", title="Managed", date="2026-01-10",
+                                   media="note", fidelity="verbatim", author="Host")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "legacy.db"
+            self.store.backup(path)
+            with SQLiteStore(path) as before:
+                before.db.execute("DROP TABLE word_rows")
+            with SQLiteStore(path) as after:
+                self.assertEqual(Memory(after).search("quartz", semantic=False)[0].record.source, source)
+                after.forget(source, confirm=True)
+                self.assertEqual(after.db.execute("SELECT count(*) FROM words").fetchone(), (0,))

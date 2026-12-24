@@ -180,7 +180,7 @@ Optional local MiniLM encoder for semantic matching.
 
 ### [stores.py](../src/adenosine/stores.py)
 
-SQLiteStore owns persistence, candidate retrieval and maintenance. InMemoryStore inherits the same behavior.
+SQLiteStore owns a dedicated archive. InMemoryStore uses the same schema in memory. LighthouseStore uses a host-owned connection and namespaced tables.
 
 | Definition | What it does |
 |---|---|

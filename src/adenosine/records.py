@@ -1,4 +1,5 @@
 """Portable records. Offsets count Unicode code points in the original text."""
+import calendar
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 import json
@@ -26,14 +27,24 @@ def label(value, maximum=120):
     return value.strip()
 
 
-def strings(values, maximum=16):
+def strings(values, maximum=16, *, label_maximum=120):
     if not isinstance(values, (list, tuple)) or len(values) > maximum:
         raise ValueError(f"Expected at most {maximum} labels")
-    return tuple(dict.fromkeys(label(v) for v in values))
+    return tuple(dict.fromkeys(label(v, label_maximum) for v in values))
 
 
 def state_identity(private_topic, topic, item, fact):
     return json.dumps([private_topic, topic.casefold(), item.casefold(), fact.casefold()])
+
+
+def metadata(record):
+    fields = [record.ref, record.title, record.item, record.fact, record.speaker,
+              *record.people, *record.topics, record.date or "", record.media]
+    if record.date and len(record.date) >= 7 and record.date[5:7].isdigit():
+        month = int(record.date[5:7])
+        if 1 <= month <= 12:
+            fields.extend([calendar.month_name[month], calendar.month_abbr[month]])
+    return " ".join(filter(None, fields))
 
 
 @dataclass(frozen=True)
@@ -146,6 +157,8 @@ class Record:
     flags: tuple[str, ...] = ()
     turns: tuple[Turn, ...] = ()
     external: ExternalReference | None = None
+    revision: int | None = None
+    retired: bool | None = None
 
     def __post_init__(self):
         label(self.ref, 256)
@@ -153,6 +166,11 @@ class Record:
             raise ValueError("Reserve L1 for current context")
         if self.ref == "L1" and self.private_topic is not None:
             raise ValueError("L1 is shared")
+        if self.revision is not None and (self.kind not in ("context", "concept")
+                or type(self.revision) is not int or self.revision < 1):
+            raise ValueError("Invalid revision")
+        if self.retired is not None and (self.kind != "concept" or self.retired is not True):
+            raise ValueError("Only concepts can be retired")
         if self.private_topic is not None:
             label(self.private_topic)
         if not isinstance(self.content, str) or "\x00" in self.content:
