@@ -38,6 +38,12 @@ uv run adenosine --lexical --db local/archives/conversations-test.db audit
 
 Each linear conversation becomes one L4 transcript of visible text turns. The importer skips empty and branched chats, excludes reasoning and tool payloads, and reports changes to previously imported IDs without overwriting them. [Import details and privacy](docs/library.md#import-a-claude-export-for-testing)
 
+## Try the Lighthouse workflow locally
+
+Run `uv run python visualization/live.py` and open [the live inspector](http://127.0.0.1:8765). The sample starts with two imported chats and no feedback. Run the two suggested queries, mark the same passages helpful for each and record each use. Watch the link become an L2 group and enter the L1 directory.
+
+Use `--conversations local/conversations.json` to start from your own export in memory. [Inspector controls and storage options](visualization/README.md)
+
 ## Test and benchmark
 
 ```sh
@@ -51,4 +57,4 @@ Use `--mode both` with the model installed to compare keyword and hybrid retriev
 
 - [Setup and MCP configuration](docs/setup.md) · [Python and MCP tools](docs/tools.md) · [Lighthouse integration](docs/library.md)
 - [Architecture](docs/architecture.md) · [Optional LLM fact extraction](examples/consolidate.py) · [Evaluation](docs/evaluation.md)
-- [Local files](local/README.md) · [Live inspector for synthetic data](visualization/README.md)
+- [Local files](local/README.md) · [Live inspector](visualization/README.md)

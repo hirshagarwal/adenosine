@@ -1,129 +1,161 @@
 "use strict";
-// Live inspector client. Every action posts one real operation; the server answers with the
-// call trace, a ranking breakdown for searches, a diff and a fresh snapshot of the archive.
 
-const $ = (id) => document.getElementById(id);
-const S = { snap: null, log: [], selected: null, lastSearch: null };
-
-const PARTS = [
-  ["coverage", "query terms found in text or metadata"],
-  ["lexical", "0.30 × keyword (FTS5/BM25) rank"],
-  ["semantic", "0.90 × embedding similarity"],
-  ["phrase", "0.40 if the whole query appears verbatim"],
-  ["original", "0.12 for a passage or source"],
-  ["verbatim", "0.12 if quotable verbatim"],
-  ["state", "0.08 for a dated fact"],
+const $ = id => document.getElementById(id);
+const S = { snap: null, log: [], selected: null, search: null, opened: new Set(), helpful: new Set() };
+const DEMO_QUERIES = [
+  "What time does the morning ferry leave Pier 9 and are bikes welcome?",
+  "Do I need a bike reservation and when does boarding close?",
 ];
 
-// ---------------------------------------------------------------- helpers
+function quantity(n, unit) {
+  return n.toLocaleString() + " " + unit + (n === 1 ? "" : "s");
+}
+
+const PARTS = [
+  ["coverage", "Term coverage"], ["lexical", "Keyword rank"], ["semantic", "Embedding similarity"],
+  ["phrase", "Exact phrase"], ["original", "Original"], ["verbatim", "Quotable"], ["state", "Dated fact"],
+];
 
 function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-}
-function shortRef(ref) {
-  const m = /^(ev|src|state|use|cluster):([0-9a-f]{6})[0-9a-f]*(:\d+)?$/.exec(ref);
-  return m ? `${m[1]}:${m[2]}…${m[3] || ""}` : ref;
+  return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 function name(ref) {
-  return (S.snap && S.snap.labels[ref]) || shortRef(ref);
+  return S.snap.labels[ref] || ref.replace(/:([0-9a-f]{6})[0-9a-f]{18,}/, ":$1…");
 }
-function chip(ref, extra = "") {
-  return `<button type="button" class="ref ${extra}" data-ref="${esc(ref)}" title="${esc(ref)} — click to read">${esc(name(ref))}</button>`;
+function chip(ref, label = name(ref)) {
+  return `<button type="button" class="ref" data-ref="${esc(ref)}" title="${esc(ref)}">${esc(label)}</button>`;
 }
-function lines(text) {
-  return String(text || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+function withRefs(value) {
+  return value.split(/(\[(?:cluster|state|use|topic|ev|src):[^\]\n]+\])/g)
+    .map((s, i) => {
+      if (i % 2 === 0) return esc(s);
+      const ref = s.slice(1, -1);
+      return chip(ref, ref.startsWith("topic:") ? ref.slice(6) : ref.split(":")[0]);
+    }).join("");
+}
+function lines(value) {
+  return value.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
 }
 function bar(value, max, threshold) {
-  const pct = Math.max(0, Math.min(100, (100 * value) / (max || 1)));
-  const tick = threshold ? `<i class="tick" style="left:${(100 * threshold) / (max || 1)}%" title="threshold ${threshold}"></i>` : "";
-  return `<span class="bar"><b style="width:${pct}%"></b>${tick}</span>`;
+  const tick = threshold ? `<i style="left:${100 * threshold / max}%"></i>` : "";
+  return `<span class="bar"><b style="width:${Math.min(100, 100 * value / max)}%"></b>${tick}</span>`;
 }
-function withRefs(text) {
-  // Turn [ref] mentions inside generated lines into clickable chips.
-  return esc(text).replace(/\[([^\]\s]{2,140})\]/g, (_, ref) => chip(ref.replace(/&amp;/g, "&")));
-}
-function toast(message) {
-  const t = $("toast");
-  t.textContent = message;
-  t.hidden = false;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 4000);
+  toast.timer = setTimeout(() => $("toast").hidden = true, 4500);
+}
+function tab(group, key) {
+  const nav = document.querySelector(`nav[data-group="${group}"]`);
+  for (const b of nav.children) b.classList.toggle("on", b.dataset.tab === key);
+  for (const pane of nav.parentElement.querySelectorAll(":scope > .pane")) pane.classList.toggle("on", pane.dataset.pane === key);
 }
 
-// ---------------------------------------------------------------- server
-
-async function run(op, params = {}) {
-  const response = await fetch("/api/op", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ op, params }),
-  });
-  const message = await response.json();
-  if (!response.ok) {
-    toast(message.error || "Request failed");
+async function request(url, body) {
+  const response = await fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body } : {});
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || "Request failed");
+  return data;
+}
+async function run(op, params = {}, file = null) {
+  try {
+    const message = await (file ? request("/api/conversations", file) : request("/api/op", JSON.stringify({ op, params })));
+    receive(message);
+    const e = message.entry;
+    if (!e.ok) { toast(e.error); return null; }
+    return e;
+  } catch (err) {
+    toast(err.message);
     return null;
   }
-  receive(message, true);
-  if (!message.entry.ok) toast(message.entry.error);
-  return message.entry;
 }
-
-function receive(message, mine) {
-  const entry = message.entry;
-  if (entry.op === "reset") S.log = [];
-  if (!S.log.some((e) => e.id === entry.id)) S.log.push(entry);
-  S.snap = message.snapshot;
-  if (mine || !S.selected || S.selected === S.log[S.log.length - 2]) S.selected = entry;
-  if (entry.op === "search" && entry.ok) S.lastSearch = entry;
-  renderAll();
+function clearQuery() {
+  S.search = null;
+  S.opened.clear();
+  S.helpful.clear();
+  $("hits").replaceChildren();
+  $("feedback").hidden = true;
 }
-
+function resetForms() {
+  clearQuery();
+  $("reader").close();
+  document.querySelectorAll("form").forEach(f => {
+    f.reset();
+    delete f.dataset.dirty;
+  });
+  $("toast").hidden = true;
+  $("page").replaceChildren();
+  for (const id of ["s-uses", "s-graph", "changes", "ranking", "calls", "result", "op-head"]) $(id).replaceChildren();
+  tab("store", "layers");
+  tab("action", "search");
+}
+function receive({entry, snapshot}) {
+  // The POST response and live stream carry the same operation.
+  if (entry.id <= (S.log.at(-1)?.id || 0)) return;
+  if (entry.op === "reset" && entry.ok) {
+    S.log = [];
+    resetForms();
+  }
+  S.log.push(entry);
+  S.log = S.log.slice(-60);
+  S.selected = entry;
+  S.snap = snapshot;
+  render(["reset", "conversations", "ingest"].includes(entry.op));
+}
+async function refresh() {
+  const data = await request("/api/state");
+  if (!data.snapshot.sourcePage) {
+    $("live").textContent = "Restart the Python server to load this version";
+    $("live").classList.remove("up");
+    return;
+  }
+  const last = S.log.at(-1);
+  if (last && !data.log.some(e => e.id === last.id && e.ms === last.ms)) resetForms();
+  S.snap = data.snapshot;
+  S.log = data.log;
+  S.selected = S.log.at(-1);
+  render(true);
+}
 function connect() {
-  const source = new EventSource("/api/events");
-  source.onopen = () => $("live").classList.add("up");
-  source.onerror = () => $("live").classList.remove("up");
-  source.onmessage = (event) => receive(JSON.parse(event.data), false);
+  const events = new EventSource("/api/events");
+  events.onopen = () => {
+    $("live").textContent = "Live";
+    $("live").classList.add("up");
+    refresh().catch(err => toast(err.message));
+  };
+  events.onerror = () => {
+    $("live").textContent = "Reconnecting";
+    $("live").classList.remove("up");
+  };
+  events.onmessage = ev => receive(JSON.parse(ev.data));
 }
-
-// ---------------------------------------------------------------- header
-
-function renderHeader() {
-  const s = S.snap;
-  $("now").value = s.now;
-  $("policy").innerHTML = `half-life <b>${s.policy.half_life_days}d</b> · promote at <b>${s.policy.min_support}</b> · ${esc(s.encoder)}`;
-  const c = s.counts;
-  $("counts").innerHTML = ["source", "passage", "state", "use"].map((k) => `<span>${c[k] || 0} ${k}s</span>`).join("") +
-    `<span>${s.clusters.length} clusters</span>`;
-  const sel = $("replaces");
-  sel.innerHTML = `<option value="">—</option>` + s.sources.filter((x) => x.current)
-    .map((x) => `<option value="${esc(x.ref)}">${esc(x.title)} (${x.date})</option>`).join("");
-  $("quick-read").innerHTML = ["L1", "L2", ...new Set(s.states.map((x) => "topic:" + x.topic)), ...s.clusters.map((x) => x.ref)]
-    .map((r) => chip(r)).join("");
-}
-
-// ---------------------------------------------------------------- operation panel
 
 function opTitle(e) {
-  const p = e.params || {};
-  const detail = p.query || p.ref || p.question || p.title || p.content || (p.days ? `+${p.days} days` : p.date) || p.mode || "";
-  return `${e.op}${detail ? " · " + String(detail).slice(0, 48) : ""}`;
+  const p = e.params;
+  const detail = p.query || p.ref || p.question || p.title || p.content || (p.days ? "+" + p.days + " days" : p.date) || p.mode || "";
+  return e.op + (detail ? " · " + String(detail).slice(0, 48) : "");
 }
 
 function renderOp() {
   const e = S.selected;
-  if (!e) return;
-  $("op-head").innerHTML = `<b>#${e.id} ${esc(opTitle(e))}</b>
-    <span class="${e.ok ? "ok" : "err"}">${e.ok ? "ok" : esc(e.error)}</span>
-    <span>${e.ms.toFixed(1)} ms</span><span>${e.trace.sqlCount} SQL</span>
-    <span>${e.touched.length} records touched</span><span>clock ${e.now}</span>`;
-  $("op-head").classList.remove("muted");
+  $("op-head").textContent = e ? `#${e.id} ${opTitle(e)} · ${e.ms.toFixed(1)} ms · ${e.ok ? "OK" : e.error}` : "Run a query to inspect its ranking and calls.";
+  if (!e) {
+    for (const id of ["changes", "calls", "ranking", "result"]) $(id).replaceChildren();
+    return;
+  }
   renderCalls(e);
   renderRanking(e);
-  renderChanges(e);
-  $("result").textContent = e.ok ? JSON.stringify(e.result, null, 2) : (e.traceback || e.error);
+  $("changes").innerHTML = e.changes.map(c => `<div class="change">${esc(c.text)}<div>${c.refs.slice(0, 6).map(r => chip(r)).join("")}</div></div>`).join("") ||
+    `<p class="hint">${e.ok ? "No change to memory." : esc(e.error)}</p>`;
+  $("result").textContent = e.ok ? JSON.stringify(e.result, null, 2) : e.error;
 }
 
 function renderCalls(e) {
+  if (["reset", "conversations"].includes(e.op)) {
+    $("calls").textContent = "Bulk operation. See JSON for the report.";
+    return;
+  }
   const total = e.trace.ms || 1;
   const rows = [];
   const walk = (span, depth) => {
@@ -160,110 +192,159 @@ function renderRanking(e) {
   const legend = PARTS.map(([k, d], i) => `<span title="${esc(d)}"><i class="p${i}"></i>${k}</span>`).join("");
   el.innerHTML = `<p class="hint">Every candidate from keyword and vector retrieval, scored by
     <code>coverage + .30·lexical + .90·semantic + .40·phrase + .12·original + .12·verbatim + .08·state</code>.
-    The top ${esc(e.params.limit || 5)} are returned; ties break by date.</p>
+    Results are ordered by score, then newer dates, then record ID.</p>
     <div class="parts-legend">${legend}</div>
     <table class="rank"><thead><tr><th>#</th><th>candidate</th><th>score</th><th>breakdown</th><th>raw lex / sim</th></tr></thead><tbody>
     ${e.scores.map((r, i) => `<tr class="${r.returned ? "returned" : ""}">
-      <td>${i + 1}</td><td>${chip(r.ref)}</td><td><b>${r.total.toFixed(3)}</b></td>
+      <td>${i + 1}</td><td>${chip(r.ref, r.title || name(r.ref))}</td><td><b>${r.total.toFixed(3)}</b></td>
       <td><span class="stack">${PARTS.map(([k], j) => r.parts[k] > 0 ? `<i class="p${j}" style="width:${(100 * r.parts[k]) / max}%" title="${k} ${r.parts[k].toFixed(3)}"></i>` : "").join("")}</span></td>
       <td class="muted">${r.lexical.toFixed(2)} / ${r.similarity.toFixed(2)}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
-function renderChanges(e) {
-  $("changes").innerHTML = e.changes.length
-    ? e.changes.map((c) => `<div class="change ${c.kind}"><span class="kind">${c.kind}</span><span>${esc(c.text)}</span>
-        <div>${c.refs.slice(0, 8).map((r) => chip(r)).join("")}</div></div>`).join("")
-    : `<p class="hint">No change to the archive. Reads and searches never write; the only side
-        effects are uses, facts, focus, ingests and the clock.</p>`;
+function titleOf(r) {
+  return r.kind === "passage" ? r.title + " #" + r.ref.split(":").at(-1) : r.title || name(r.ref);
 }
-
-// ---------------------------------------------------------------- search hits + feedback
-
+function evidenceButtons(ref) {
+  return `<button type="button" data-cite="${esc(ref)}">Cite in fact</button>
+    <button type="button" data-focus="${esc(ref)}">Link to focus</button>`;
+}
+function flags(r) {
+  return (r.flags || []).map(f => `<span class="flag">${esc(f)}</span>`).join(" ");
+}
+function helpfulBox(ref) {
+  return `<label class="helpful"><input type="checkbox" data-helpful="${esc(ref)}" ${S.helpful.has(ref) ? "checked" : ""}> Helpful</label>`;
+}
 function renderHits() {
-  const e = S.lastSearch;
-  const el = $("hits");
-  if (!e) { el.innerHTML = ""; return; }
-  const scores = Object.fromEntries(e.scores.map((r) => [r.ref, r]));
-  const card = (hit, suggestion) => {
+  const e = S.search;
+  if (!e) {
+    const demo = S.snap.mode === "demo";
+    $("hits").innerHTML = demo ? `<div class="guide"><h2>Try the two sample chats</h2>
+      <p>Run the first query and mark both assistant replies helpful. Record the use, then repeat for the second query to see a group appear in L2 and L1.</p>
+      ${DEMO_QUERIES.map(q => `<button data-query="${esc(q)}">${esc(q)} →</button>`).join("")}</div>`
+      : S.snap.counts.passage ? '<p class="hint">Search for a name, a decision or a phrase from your archive.</p>'
+        : '<div class="guide"><h2>Start with a conversation</h2><button data-action="import">Import chats →</button></div>';
+    return;
+  }
+  const {direct, suggestion} = e.result;
+  const card = hit => {
     const r = hit.record;
-    const sc = scores[r.ref];
-    const pickable = !r.ref.startsWith("cluster:");
-    return `<div class="hit-card ${suggestion ? "suggested" : ""}" data-ref="${esc(r.ref)}">
-      <div class="hit-top">${chip(r.ref)}<span class="muted">${esc(r.kind)} · ${esc(r.date || "")}</span>
-        ${(r.flags || []).map((f) => `<span class="flag ${f}">${f}</span>`).join("")}
-        <span class="grow"></span>${sc ? `<b>${sc.total.toFixed(2)}</b>` : ""}
-        ${pickable ? `<label class="helpful"><input type="checkbox" value="${esc(r.ref)}"> helpful</label>` : ""}</div>
-      ${suggestion ? `<div class="reason">${withRefs(hit.reason)}</div>` : ""}
-      <div class="text">${esc(r.content.replace(/\s+/g, " ").slice(0, 260))}</div></div>`;
+    const score = e.scores.find(row => row.ref === r.ref);
+    const stable = ["source", "passage", "state", "summary"].includes(r.kind);
+    return `<article class="card">
+      <div class="row">${chip(r.ref, titleOf(r))}<span class="hint">${esc(r.date)} · ${esc(r.kind)}</span>${flags(r)}
+        ${score ? `<b class="score">${score.total.toFixed(2)}</b>` : ""}</div>
+      ${hit.reason ? `<p class="reason">${withRefs(hit.reason)}</p>` : ""}
+      <p>${esc(r.content)}</p><div class="row">
+        ${stable ? helpfulBox(r.ref) : ""}
+        ${["passage", "source"].includes(r.kind) ? evidenceButtons(r.ref) : ""}
+        ${r.kind === "cluster" ? '<span class="hint">Open this group to select individual passages.</span>' : ""}
+      </div></article>`;
   };
-  const direct = e.result.direct || [];
-  el.innerHTML = `<div class="hits-head">${direct.length} direct ${direct.length === 1 ? "hit" : "hits"} for “${esc(e.params.query)}”</div>` +
-    direct.map((h) => card(h, false)).join("") +
-    (e.result.suggestion ? `<div class="hits-head">Learned suggestion</div>` + card(e.result.suggestion, true) : "") +
-    (direct.length ? `<div class="row"><button type="button" id="record-use" class="primary">Record use: mark ticked results helpful</button></div>
-      <p class="hint">All shown results count as looked up. Ticked ones are reinforced together.</p>` : "");
-  const btn = $("record-use");
-  if (btn) btn.onclick = () => {
-    const shown = [...el.querySelectorAll(".hit-card")].map((c) => c.dataset.ref).filter((r) => !r.startsWith("cluster:"));
-    const helpful = [...el.querySelectorAll(".helpful input:checked")].map((i) => i.value);
-    run("use", { question: e.params.query, looked_up: shown, helpful });
-  };
+  $("hits").innerHTML = `<div class="row hits-head"><b>${quantity(direct.length, "result")}</b><button data-inspect="${e.id}">View ranking</button></div>
+    <p class="hint">“${esc(e.params.query)}”</p>` + direct.map(card).join("") + (suggestion ? card(suggestion) : "");
+  updateFeedback();
+}
+function updateFeedback() {
+  $("feedback").hidden = !S.search;
+  if (!S.search) return;
+  const done = S.search.recorded;
+  document.querySelectorAll("#hits [data-helpful]").forEach(input => {
+    input.checked = S.helpful.has(input.dataset.helpful);
+    input.disabled = done;
+  });
+  const shown = new Set([...$("hits").querySelectorAll("[data-helpful]")].map(x => x.dataset.helpful));
+  const extra = [...S.opened].filter(ref => !shown.has(ref));
+  $("extra").innerHTML = done ? "" : extra.map(r => `<div>${chip(r)} ${helpfulBox(r)}</div>`).join("");
+  $("selection").textContent = `${S.helpful.size} helpful · ${S.opened.size} opened`;
+  $("record-use").disabled = done || S.helpful.size > 12 || !S.opened.size || S.opened.size > 40;
+  $("record-use").textContent = done ? "Use recorded" : "Record use";
+  $("feedback-note").innerHTML = done ? "Run another query to record a new request." +
+    (S.snap.mode === "demo" && S.search.params.query === DEMO_QUERIES[0] ? ` <button data-query="${DEMO_QUERIES[1]}">Try the second question →</button>` : "")
+    : "Opening a record or marking it helpful adds it to this request. Only checked results earn credit. Up to 12 helpful and 40 opened.";
+}
+async function search() {
+  const f = $("f-search");
+  const e = await run("search", { query: f.query.value.trim(), kind: f.kind.value || null,
+    limit: Number(f.limit.value), as_of: f.as_of.value || null, history: f.history.checked,
+    semantic: f.semantic.checked, suggest: f.suggest.checked });
+  if (!e) return;
+  clearQuery();
+  S.search = e;
+  renderHits();
+  tab("store", "layers");
+  f.parentElement.scrollTop = 0;
+}
+async function read(params) {
+  const e = await run("read", params);
+  if (!e) return;
+  const {record: r, next_offset, directory} = e.result;
+  const stable = ["passage", "source", "state", "summary"].includes(r.kind);
+  const pick = stable && S.search && !S.search.recorded;
+  if (pick) S.opened.add(r.ref);
+  updateFeedback();
+  $("page").innerHTML = `<h2>${esc(titleOf(r))}</h2><code>${esc(r.ref)}</code>
+    <p class="hint">${[r.kind, r.date, r.speaker, r.fidelity, r.origin].filter(Boolean).map(esc).join(" · ")} ${flags(r)}</p>
+    <pre>${["topic","directory","cluster"].includes(r.kind) ? withRefs(r.content) : esc(r.content)}</pre>
+    ${directory.map(line => `<p>${withRefs(line)}</p>`).join("")}
+    ${(r.evidence || []).map(ref => chip(ref)).join("")}
+    <div class="row">
+      ${r.previous ? chip(r.previous,"← Previous") : ""}
+      ${r.source ? `<button data-ref="${esc(r.source)}" data-offset="${r.start}">Source · ${r.start}–${r.end}</button>` : ""}
+      ${r.following ? chip(r.following,"Next →") : ""}
+      ${next_offset != null ? `<button id="more">Next page →</button>` : ""}
+      ${stable ? chip("links:" + r.ref,"Links") : ""}
+    </div>
+    <div class="row">${pick ? helpfulBox(r.ref) : ""}
+    ${["passage", "source"].includes(r.kind) ? evidenceButtons(r.ref) : ""}</div>`;
+  if ($("more")) $("more").onclick = () => read({...params, offset: next_offset});
+  $("reader").showModal();
+  $("reader").scrollTop = 0;
 }
 
-// ---------------------------------------------------------------- archive panel
-
-function renderL1() {
-  const l1 = S.snap.l1;
-  $("s-l1").innerHTML = `<h3>Stored focus ${chip("L1")}</h3>
-    <div class="box">${esc(l1.stored) || '<span class="muted">empty</span>'}</div>
-    ${l1.content !== l1.stored ? `<p class="flag stale">Shown as: ${esc(l1.content)}</p>` : ""}
-    ${l1.evidence.length ? `<p>Linked: ${l1.evidence.map((r) => chip(r)).join("")}</p>` : ""}
-    <h3>Directory generated on read <span class="muted">(clusters and latest fact per topic, within the token budget)</span></h3>
-    ${l1.directory.length ? l1.directory.map((d) => `<div class="dir">${withRefs(d)}</div>`).join("") : '<p class="muted">Nothing promoted yet.</p>'}`;
-}
-
-function renderL2() {
-  const s = S.snap;
+function renderLayers() {
+  const s = S.snap, c = s.counts;
   const min = s.policy.min_support;
-  const max = Math.max(min * 2, ...s.edges.map((e) => e.support), ...s.clusters.map((c) => c.strength));
-  const clusters = s.clusters.map((c) => `<div class="card" data-ref="${esc(c.ref)}">
-      <div class="card-top">${chip(c.ref)}<span class="grow"></span><span>strength <b>${c.strength.toFixed(2)}</b></span>${bar(c.strength, max, min)}</div>
-      <div>${c.members.map((m) => chip(m)).join("")}</div>
-      <div class="muted">${c.uses.length} supporting uses · last ${c.last}</div></div>`).join("");
-  const edges = s.edges.map((e) => `<div class="edge ${e.promoted ? "promoted" : "forming"}" data-ref="${esc(e.a)}|${esc(e.b)}">
-      ${chip(e.a)}<span>↔</span>${chip(e.b)}<span class="grow"></span>
-      <span class="muted">${e.uses.length} use${e.uses.length > 1 ? "s" : ""}</span>
-      <b>${e.support.toFixed(2)}</b>${bar(e.support, max, min)}
-      <span class="badge">${e.promoted ? "promoted" : "forming"}</span></div>`).join("");
-  const topics = {};
-  s.states.forEach((x) => (topics[x.topic] ||= []).push(x));
-  const facts = Object.entries(topics).map(([topic, rows]) => `<h4>${chip("topic:" + topic)}</h4>
-      <table class="facts">${rows.map((x) => `<tr data-ref="${esc(x.ref)}" class="${x.flags.includes("historical") ? "old" : ""}">
-        <td>${esc(x.item)} · ${esc(x.fact)}</td><td>${chip(x.ref)}</td><td class="date">${esc(x.date)}</td>
-        <td>${x.flags.map((f) => `<span class="flag ${f}">${f}</span>`).join("")}</td>
-        <td>${x.evidence.map((r) => chip(r)).join("")}</td></tr>`).join("")}</table>`).join("");
-  $("s-l2").innerHTML = `<h3>Clusters <span class="muted">(connected passages whose links reached ${min})</span></h3>
-    ${clusters || '<p class="muted">None yet. Mark two passages helpful together on two requests.</p>'}
-    <h3>Links <span class="muted">(pairs co-marked helpful; support = Σ 0.5^(age / ${s.policy.half_life_days}d))</span></h3>
-    ${edges || '<p class="muted">No feedback recorded.</p>'}
-    <h3>Dated facts</h3>${facts || '<p class="muted">No facts written.</p>'}`;
+  const p = c.passage || 0, n = c.source || 0;
+  $("s-l3").innerHTML = `<div class="metric"><strong>${p.toLocaleString()}</strong> passage${p === 1 ? "" : "s"} <span>from ${quantity(n, "L4 source")}</span></div>
+    <p class="hint">${s.imported ? `Latest import · ${s.imported.imported} added of ${quantity(s.imported.total, "chat")}` : "Each passage links back to its original source."}</p>`;
+  const clusters = s.clusters.map(c => `<div class="cluster">${chip(c.ref)} <b>${c.strength.toFixed(2)} support</b>
+    <div>${c.members.map(r => chip(r)).join("")}</div></div>`).join("");
+  const edges = s.edges.map(e => `<div class="edge">
+    <div>${chip(e.a)} ↔ ${chip(e.b)}</div>
+    <div class="row">${bar(e.support, Math.max(min * 1.5,e.support), min)}
+    <b>${e.support.toFixed(2)} / ${min}</b>
+    <span class="${e.promoted ? "ok" : "hint"}">${e.promoted ? "In group" : e.strong ? "Outside groups" : "Forming"}</span></div></div>`).join("");
+  const facts = s.states.map(x => `<div class="fact ${x.flags.includes("historical") ? "old" : ""}">
+    ${chip("topic:" + x.topic,x.topic)} ${esc(x.item)} · ${esc(x.fact)} · ${esc(x.date)} ${flags(x)}
+    <div>${chip(x.ref)} ← ${x.evidence.map(r => chip(r)).join("")}</div></div>`).join("");
+  $("s-l2").innerHTML = `<div class="metric"><strong>${s.clusters.length}</strong> group${s.clusters.length === 1 ? "" : "s"} <span>${quantity(c.state || 0, "dated fact")} · ${quantity(s.uses.length, "use")}</span></div>
+    ${clusters}${edges || '<p class="hint">Mark the same pair of passages helpful on two separate requests to form a group.</p>'}
+    <p class="hint">Group threshold ${min} · Support halves every ${s.policy.half_life_days} days.</p>${facts}`;
+  const l = s.l1;
+  $("s-l1").innerHTML = `<h3>Focus ${flags(l)}</h3>
+    <div class="focus">${esc(l.content) || '<span class="hint">No focus set.</span>'} ${l.evidence.map(r => chip(r)).join("")}</div>
+    <h3>Generated directory</h3>${l.directory.map(d => `<div class="dir">${withRefs(d)}</div>`).join("") ||
+    '<p class="hint">Groups and topic entries appear here as L2 grows.</p>'}`;
 }
 
-function renderL3() {
-  const s = S.snap;
-  $("s-l3").innerHTML = s.sources.map((src) => `<details class="source ${src.current ? "" : "old"}" data-ref="${esc(src.ref)}" open>
-      <summary>${chip(src.ref)} <span class="muted">${esc(src.date)} · ${esc(src.media)} · ${esc(src.fidelity)}
-        ${src.topics.length ? "· " + src.topics.map(esc).join(", ") : ""}</span>
-        ${src.current ? "" : '<span class="flag historical">historical</span>'}
-        ${src.replaces ? `<span class="muted">replaces</span> ${chip(src.replaces)}` : ""}</summary>
-      ${src.passages.map((p) => `<div class="passage ${p.current ? "" : "old"}" data-ref="${esc(p.ref)}">
-        <span class="idx">#${p.index}</span>
-        <span class="text"><b>${esc(p.speaker)}</b> ${esc(p.text.replace(/^\s*(\[[^\]]*\]\s*)?[^:\n]{1,48}:\s/, ""))}</span>
-        <button type="button" class="mini" data-cite="${esc(p.ref)}" title="Add to the Fact or Feedback evidence">cite</button>
-        <button type="button" class="mini" data-links="${esc(p.ref)}" title="Read learned links">links</button>
-      </div>`).join("")}
-    </details>`).join("") || '<p class="muted">Archive is empty. Use Ingest.</p>';
+function passageRow(p) {
+  return `<article class="passage"><div>${chip(p.ref, "#" + p.index)} ${esc(p.speaker)} · ${p.start}–${p.end}
+    ${p.consolidated ? " · Consolidated" : ""}</div>
+    <p>${esc(p.text)}${p.text.length < p.end - p.start ? "…" : ""}</p>${evidenceButtons(p.ref)}</article>`;
+}
+function renderSources(rows, offset = 0) {
+  const total = S.snap.counts.source || 0, next = offset + rows.length;
+  $("sources").innerHTML = `<div class="row"><b>${total ? offset + 1 : 0}–${next} of ${total} sources</b>
+    ${offset ? `<button data-sources="${Math.max(0,offset - S.snap.sourcePage)}">Previous</button>` : ""}
+    ${next < total ? `<button data-sources="${next}">Next</button>` : ""}</div>` +
+    rows.map(src => `<details><summary>${esc(src.title)} · ${quantity(src.size, "passage")} ${src.current ? "" : " · Historical"}</summary>
+      ${chip(src.ref, "Read source")} ${esc(src.date)} · ${esc(src.fidelity)} · ${esc(src.media)}
+      <p class="hint">${esc(src.origin)} ${src.replaces ? "replaces " + chip(src.replaces) : ""}</p>
+      ${src.passages.map(passageRow).join("")}
+      ${src.size > src.passages.length ? `<button data-more="${esc(src.ref)}" data-size="${src.size}" data-start="${src.passages.length}">More passages</button>` : ""}
+    </details>`).join("");
+  $("sources").scrollTop = 0;
 }
 
 function renderUses() {
@@ -279,7 +360,7 @@ function renderUses() {
 
 function renderGraph() {
   const s = S.snap;
-  const e = S.selected;
+  const e = S.search;
   const hits = new Set(e && e.op === "search" && e.ok ? (e.result.direct || []).map((h) => h.record.ref) : []);
   const nodes = [...new Set([...s.edges.flatMap((x) => [x.a, x.b]), ...[...hits].filter((r) => r.startsWith("ev:"))])];
   if (!nodes.length) {
@@ -298,7 +379,7 @@ function renderGraph() {
   const lines = s.edges.map((x) => {
     const [x1, y1] = pos[x.a], [x2, y2] = pos[x.b];
     return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${x.promoted ? "promoted" : "forming"}" stroke-width="${1 + 3 * x.support}">
-      <title>${esc(name(x.a))} ↔ ${esc(name(x.b))}: ${x.support.toFixed(2)} (${x.promoted ? "promoted" : "needs " + min})</title></line>
+      <title>${esc(name(x.a))} ↔ ${esc(name(x.b))}: ${x.support.toFixed(2)} (${x.promoted ? "promoted" : x.strong ? "outside groups" : "needs " + min})</title></line>
       <text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 4}" class="w">${x.support.toFixed(2)}</text>`;
   }).join("");
   const dots = nodes.map((n) => {
@@ -307,174 +388,164 @@ function renderGraph() {
     const dx = Math.cos(t) * 12, dy = Math.sin(t) * 14 + 4;
     return `<g class="node ${hits.has(n) ? "hit" : ""}" data-ref="${esc(n)}">
       <circle cx="${x}" cy="${y}" r="8"><title>${esc(n)}</title></circle>
-      <text x="${x + dx}" y="${y + dy}" text-anchor="${anchor}">${esc(name(n))}</text></g>`;
+      <text x="${x + dx}" y="${y + dy}" text-anchor="${anchor}">${esc(name(n).length > 18 ? name(n).slice(0,14) + "…" + name(n).slice(-3) : name(n))}</text></g>`;
   }).join("");
-  $("s-graph").innerHTML = `<p class="hint">Solid: promoted links (support ≥ ${min}). Dashed: forming. Width follows support. Filled orange: hits of the selected search. Click a node to read it.</p>
+  $("s-graph").innerHTML = `<p class="hint">Solid lines connect grouped passages. Dashed lines show other pairs. Orange nodes are current query hits.</p>
     <svg viewBox="0 0 ${W} ${H}" class="graph">${lines}${dots}</svg>`;
-  $("s-graph").querySelectorAll(".node").forEach((g) => (g.onclick = () => run("read", { ref: g.dataset.ref })));
+  $("s-graph").querySelectorAll(".node").forEach((g) => (g.onclick = () => read({ ref: g.dataset.ref })));
 }
 
-function highlight() {
-  const e = S.selected;
-  document.querySelectorAll(".store [data-ref]").forEach((el) => el.classList.remove("hit", "new", "touched"));
-  if (!e) return;
-  const hits = new Set();
-  if (e.op === "search" && e.ok) {
-    (e.result.direct || []).forEach((h) => hits.add(h.record.ref));
-    if (e.result.suggestion) hits.add(e.result.suggestion.record.ref);
-  } else if (e.op === "read" && e.ok) hits.add(e.result.record.ref);
-  const added = new Set(e.changes.flatMap((c) => c.refs));
-  const touched = new Set(e.touched);
-  document.querySelectorAll(".store [data-ref]").forEach((el) => {
-    const refs = el.dataset.ref.split("|");
-    if (refs.some((r) => hits.has(r))) el.classList.add("hit");
-    else if (refs.length > 1 ? refs.every((r) => added.has(r)) : added.has(refs[0])) el.classList.add("new");
-    else if (refs.some((r) => touched.has(r))) el.classList.add("touched");
-  });
+function render(reloadSources) {
+  const s = S.snap;
+  $("mode").textContent = s.persistent ? "On disk · Writes saved" : (s.mode === "demo" ? "Sample chats" : "In memory");
+  $("mode").classList.toggle("warn", s.persistent);
+  $("reset").hidden = s.persistent;
+  $("now").value = s.now;
+  $("encoder").textContent = s.encoder;
+  const f = $("f-search");
+  f.semantic.disabled = !s.semantic;
+  if (!s.semantic) f.semantic.checked = false;
+  const report = s.imported;
+  $("clean-import").hidden = s.persistent || !s.counts.source;
+  $("destination").textContent = (s.persistent ? "This writes to your database." : "In memory until reset or shutdown.") +
+    " Imports add to this archive. All connected tabs share the public records.";
+  $("report").textContent = report ? Object.entries(report).map(([k,v]) => v + " " + k).join(" · ") : "";
+  $("quick-read").innerHTML = [...new Set(["L1","L2",...s.states.map(x => "topic:" + x.topic),...s.clusters.map(c => c.ref)])].map(r => chip(r)).join("");
+  if (reloadSources) renderSources(s.sources);
+  if (!S.search) renderHits();
+  renderLayers();
+  if (document.querySelector('[data-pane="inspect"].on')) renderOp();
+  if ($("s-graph").classList.contains("on")) renderGraph();
+  if ($("s-uses").classList.contains("on")) renderUses();
+  $("log").innerHTML = '<b>History</b>' + S.log.slice().reverse().map(e =>
+    `<button class="${e.ok ? "" : "failed"}" data-inspect="${e.id}" title="${esc(opTitle(e))}">#${e.id} ${esc(opTitle(e))}</button>`
+  ).join("") + (S.log.length ? "" : '<span class="hint">Select an operation here to inspect it.</span>');
 }
 
-function renderLog() {
-  $("log").innerHTML = S.log.slice().reverse().map((e) =>
-    `<button class="entry ${e.ok ? "" : "failed"} ${S.selected && S.selected.id === e.id ? "on" : ""}" data-id="${e.id}"
-      title="${esc(opTitle(e))}">#${e.id} ${esc(opTitle(e))}<small>${e.ms.toFixed(1)} ms · ${e.changes.length} Δ</small></button>`).join("") ||
-    `<span class="muted">History of operations appears here.</span>`;
-}
-
-function renderAll() {
-  if (!S.snap) return;
-  renderHeader();
-  renderOp();
-  renderHits();
-  renderL1();
-  renderL2();
-  renderL3();
-  renderUses();
-  renderGraph();
-  highlight();
-  renderLog();
-}
-
-// ---------------------------------------------------------------- wiring
-
-function formData(form) {
-  const data = {};
-  for (const el of form.elements) {
-    if (!el.name) continue;
-    data[el.name] = el.type === "checkbox" ? el.checked : el.value.trim();
+function action(key) {
+  if (key === "focus" && !$("f-focus").dataset.dirty) {
+    $("f-focus").content.value = S.snap.l1.stored;
+    $("f-focus").evidence.value = S.snap.l1.evidence.join("\n");
   }
-  return data;
+  tab("action", key);
 }
-
-function tabs() {
-  document.querySelectorAll("nav.tabs").forEach((nav) => {
-    nav.addEventListener("click", (ev) => {
-      const b = ev.target.closest("button[data-tab]");
-      if (!b) return;
-      showTab(nav, b.dataset.tab);
-    });
-  });
-}
-function showTab(nav, tab) {
-  nav.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.tab === tab));
-  nav.parentElement.querySelectorAll(":scope > .pane").forEach((p) => p.classList.toggle("on", p.dataset.pane === tab));
-}
-function actionTab(tab) {
-  showTab(document.querySelector('nav[data-group="action"]'), tab);
-}
-
 function wire() {
-  tabs();
-  $("f-search").onsubmit = (ev) => {
+  const searchForm = $("f-search");
+  $("filters").onclick = () => {
+    $("options").hidden = !$("options").hidden;
+    $("filters").setAttribute("aria-expanded", !$("options").hidden);
+  };
+  $("close").onclick = () => $("reader").close();
+  $("now").onchange = ev => ev.target.value && run("clock",{ date: ev.target.value });
+  $("reset").onchange = ev => {
+    const mode = ev.target.value;
+    ev.target.value = "";
+    if (mode && confirm("Replace this in-memory archive and clear its history for every tab?")) run("reset", {mode});
+  };
+  $("clean-import").onclick = async () => {
+    if (confirm("Clear the in-memory archive and history for all tabs before choosing an export?") &&
+        await run("reset", {mode:"empty"})) action("import");
+  };
+  $("f-focus").oninput = () => $("f-focus").dataset.dirty = "true";
+  document.addEventListener("change", ev => {
+    const ref = ev.target.dataset.helpful;
+    if (!ref || !S.search || S.search.recorded) return;
+    S.opened.add(ref);
+    if (ev.target.checked) S.helpful.add(ref);
+    else S.helpful.delete(ref);
+    updateFeedback();
+  });
+  $("record-use").onclick = async () => {
+    const query = S.search;
+    if (!query || query.recorded) return;
+    $("record-use").disabled = true;
+    const e = await run("use", {question: query.params.query, looked_up: [...S.opened], helpful: [...S.helpful]});
+    query.recorded = Boolean(e);
+    updateFeedback();
+    if (e) tab("store","layers");
+  };
+  document.addEventListener("submit", async ev => {
     ev.preventDefault();
-    const d = formData(ev.target);
-    run("search", { query: d.query, limit: Number(d.limit) || 5, kind: d.kind || null, as_of: d.as_of || null,
-      semantic: d.semantic, suggest: d.suggest, history: d.history });
-  };
-  $("f-read").onsubmit = (ev) => {
-    ev.preventDefault();
-    const d = formData(ev.target);
-    run("read", { ref: d.ref, as_of: d.as_of || null, history: d.history });
-  };
-  $("f-use").onsubmit = (ev) => {
-    ev.preventDefault();
-    const d = formData(ev.target);
-    run("use", { question: d.question, looked_up: lines(d.looked_up), helpful: lines(d.helpful) });
-  };
-  $("f-ingest").onsubmit = async (ev) => {
-    ev.preventDefault();
-    const d = formData(ev.target);
-    const e = await run("ingest", { title: d.title, date: d.date || null, content: ev.target.content.value,
-      topics: lines(d.topics), people: lines(d.people), media: d.media, fidelity: d.fidelity, replaces: d.replaces || null });
-    if (e && e.ok) ev.target.reset();
-  };
-  $("f-state").onsubmit = (ev) => {
-    ev.preventDefault();
-    const d = formData(ev.target);
-    run("state", { content: d.content, topic: d.topic, item: d.item, fact: d.fact, date: d.date || null, evidence: lines(d.evidence) });
-  };
-  $("f-focus").onsubmit = (ev) => {
-    ev.preventDefault();
-    const d = formData(ev.target);
-    run("focus", { content: ev.target.content.value, evidence: lines(d.evidence) });
-  };
-  $("example").onclick = () => {
-    const f = $("f-ingest");
-    f.title.value = "Launch update";
-    f.topics.value = "Launch";
-    f.people.value = "Ada, Noor";
-    f.content.value = "Ada: The launch moves to March 19 because Pier 9 double-booked.\n" +
-      "Noor: Guests can still take the ferry, the last crossing is at 23:00.\n" +
-      "Ada: Keep the live stream, the budget stays at 45,000 euros.";
-  };
-  document.querySelectorAll(".clock button").forEach((b) => (b.onclick = () => run("clock", { days: Number(b.dataset.days) })));
-  $("now").onchange = (ev) => ev.target.value && run("clock", { date: ev.target.value });
-  $("reset-seed").onclick = () => run("reset", { mode: "seed" });
-  $("reset-empty").onclick = () => run("reset", { mode: "empty" });
-
-  document.body.addEventListener("click", (ev) => {
-    const ref = ev.target.closest("button.ref");
-    if (ref) {
-      ev.preventDefault();
-      run("read", { ref: ref.dataset.ref });
+    const f = ev.target, op = f.id.slice(2);
+    const data = Object.fromEntries(new FormData(f));
+    if (op === "search") return search();
+    if (op === "read") return read({...data, history: f.history.checked});
+    const button = f.querySelector(".primary");
+    button.disabled = true;
+    let entry;
+    if (op === "import") {
+      button.textContent = "Importing…";
+      entry = await run("conversations", {}, data.file);
+      button.textContent = "Import chats";
+    } else {
+      for (const field of ["evidence", "topics", "people"]) if (field in data) data[field] = lines(data[field]);
+      entry = await run(op, data);
+    }
+    button.disabled = false;
+    if (!entry) {
+      if (op === "import") $("report").textContent = "Import interrupted. Complete chats may already be saved. Retry the export to resume.";
       return;
     }
-    const cite = ev.target.closest("[data-cite]");
-    if (cite) {
-      const active = document.querySelector('nav[data-group="action"] .on').dataset.tab;
-      const form = active === "use" ? $("f-use") : active === "focus" ? $("f-focus") : $("f-state");
-      const field = active === "use" ? form.helpful : form.evidence;
-      if (active === "use" && !lines(form.looked_up.value).includes(cite.dataset.cite))
-        form.looked_up.value = [...lines(form.looked_up.value), cite.dataset.cite].join("\n");
-      if (!lines(field.value).includes(cite.dataset.cite)) field.value = [...lines(field.value), cite.dataset.cite].join("\n");
-      if (!["use", "focus", "state"].includes(active)) actionTab("state");
-      toast(`Added ${name(cite.dataset.cite)} to ${active === "use" ? "Feedback" : active === "focus" ? "Focus" : "Fact"} evidence`);
-      return;
-    }
-    const links = ev.target.closest("[data-links]");
-    if (links) {
-      run("read", { ref: "links:" + links.dataset.links });
-      return;
-    }
-    const entry = ev.target.closest("#log .entry");
-    if (entry) {
-      S.selected = S.log.find((e) => e.id === Number(entry.dataset.id));
-      renderAll();
-    }
+    f.reset();
+    delete f.dataset.dirty;
+    tab("store","layers");
+    if (op === "import") clearQuery();
+    action("search");
+    renderHits();
+    toast(op === "import" ? `${entry.result.imported} chats added. See Import for details.` : "Saved");
+  });
+  document.addEventListener("click", async ev => {
+    const button = ev.target.closest("button");
     const call = ev.target.closest(".call-line");
     if (call) call.parentElement.classList.toggle("open");
+    if (!button) return;
+    const d = button.dataset;
+    if (d.tab) {
+      const group = button.parentElement.dataset.group;
+      if (group === "action") return action(d.tab);
+      tab(group,d.tab);
+      if (group === "store") render(false);
+    }
+    if (d.action) action(d.action);
+    if (d.open) tab("store", d.open);
+    if (d.query) {
+      searchForm.query.value = d.query;
+      searchForm.requestSubmit();
+    }
+    if (d.days) run("clock", {days: Number(d.days)});
+    if (d.ref) read({ref: d.ref, offset: Number(d.offset || 0)});
+    if (d.focus || d.cite) {
+      $("reader").close();
+      const target = d.focus ? "focus" : "state";
+      action(target);
+      const f = $("f-" + target);
+      f.evidence.value = [...new Set([...lines(f.evidence.value), d.focus || d.cite])].join("\n");
+      f.dataset.dirty = "true";
+    }
+    if (d.inspect) {
+      const e = S.log.find(e => e.id === Number(d.inspect));
+      if (!e) return toast("This operation has left the history.");
+      S.selected = e;
+      tab("store","inspect");
+      tab("op",e.op === "search" ? "ranking" : e.op === "read" ? "result" : "changes");
+      renderOp();
+    }
+    try {
+      if (d.sources) renderSources(await request("/api/sources?offset=" + d.sources), Number(d.sources));
+      if (d.more) {
+        button.disabled = true;
+        const rows = await request("/api/passages?" + new URLSearchParams({source: d.more, offset: d.start}));
+        button.insertAdjacentHTML("beforebegin", rows.map(passageRow).join(""));
+        d.start = Number(d.start) + rows.length;
+        if (!rows.length || Number(d.start) >= Number(d.size)) button.remove();
+        button.disabled = false;
+      }
+    } catch (err) {
+      button.disabled = false;
+      toast(err.message);
+    }
   });
 }
 
-async function start() {
-  wire();
-  const response = await fetch("/api/state");
-  const data = await response.json();
-  S.snap = data.snapshot;
-  S.log = data.log;
-  S.selected = S.log[S.log.length - 1] || null;
-  S.lastSearch = [...S.log].reverse().find((e) => e.op === "search" && e.ok) || null;
-  renderAll();
-  connect();
-}
-
-start();
+wire();
+connect();

@@ -74,7 +74,8 @@ class Associations:
         self.weights = {key: policy.weight(event["date"], now)
                         for key, event in self.events.items()}
 
-    def _pairs(self, target=None):
+    def pairs(self, target=None, *, include_weak=False):
+        """Yield direct co-use support and proofs, optionally including links still forming."""
         proofs = defaultdict(list)
         for use, event in self.events.items():
             refs = sorted(set(event["helpful"]))
@@ -85,13 +86,13 @@ class Associations:
                     proofs[pair].append(use)
         for pair, uses in proofs.items():
             strength = fsum(self.weights[u] for u in uses)
-            if strength >= self.policy.min_support:
+            if include_weak or strength >= self.policy.min_support:
                 yield pair, strength, uses
 
     def related(self, ref):
         """Direct neighbors can be any stable public record, including authored states."""
         neighbors = []
-        for (a, b), strength, uses in self._pairs(ref):
+        for (a, b), strength, uses in self.pairs(ref):
             other = b if ref == a else a
             if self.store.is_current(other, self.now):
                 neighbors.append((-strength, other, uses[:3]))
@@ -101,7 +102,7 @@ class Associations:
         # Filter before traversal so a replaced or private passage cannot bridge groups.
         eligible = {}
         graph = defaultdict(dict)
-        for (a, b), _, uses in self._pairs():
+        for (a, b), _, uses in self.pairs():
             for ref in (a, b):
                 if ref not in eligible:
                     r = self.store.get(ref)

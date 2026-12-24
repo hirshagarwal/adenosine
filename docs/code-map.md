@@ -9,6 +9,7 @@ flowchart TD
     A["CLI or MCP · cli.py"] --> M["Memory · memory.py"]
     P["Python client"] --> M
     F["CLI file import"] --> I["SQLiteStore.ingest"]
+    V["Live inspector or CLI"] --> C1["import_conversations"] --> I
     L["Lighthouse · ingest_transcript"] --> I
     I --> R["records.py · passages"]
     R --> S["SQLiteStore · stores.py"]
@@ -46,7 +47,7 @@ Run `uv run python -m unittest -v` from the repository root. For a retrieval bas
 ## Supporting files
 
 - **Packaging** — `pyproject.toml` defines the package, extras and CLI entry point. `uv.lock` locks dependencies. `requirements.txt` supplies pip pins. The two `scripts/setup_model` scripts download model files for PowerShell and Unix shells.
-- **Evaluation** — `benchmarks/fixtures/examples.jsonl` contains labeled examples. To watch retrieval live, run `visualization/live.py` with the seeded data or `--corpus` and a JSONL file in the same format.
+- **Evaluation** — `benchmarks/fixtures/examples.jsonl` contains labeled examples. To watch retrieval live, run `visualization/live.py` with the two sample chats, `--seed`, `--conversations` or `--corpus` and a JSONL file in the same format.
 - **Presentation** — `visualization/live/` holds the inspector page, script and styles. `logo/Adenosine logo.html` is a separate brand asset. The visualization ignore file keeps old replay output local.
 - **Reference** — The root README introduces the project. [Architecture](architecture.md) describes invariants, [library](library.md) covers embedding, [tools](tools.md) covers permissions, [setup](setup.md) covers installation and [evaluation](evaluation.md) explains metrics. The visualization and local READMEs cover the live inspector and private workspace. Git attributes and ignore rules control repository handling. Local archives, personal corpora, dependencies and generated builds are outside this index.
 
@@ -75,9 +76,9 @@ Derives public L2 groups from L3 evidence and helpful use records. Run [the exam
 | [`Cluster.summary`](../src/adenosine/associations.py#L55) | Format one directory entry |
 | [`Cluster.record`](../src/adenosine/associations.py#L59) | Assemble a readable group with evidence and use IDs |
 | [`Associations.__init__`](../src/adenosine/associations.py#L69) | Load dated feedback and calculate weights |
-| [`Associations._pairs`](../src/adenosine/associations.py#L77) | Keep directly reinforced pairs reaching the support threshold |
-| [`Associations.related`](../src/adenosine/associations.py#L91) | Rank direct neighbors and include supporting request IDs |
-| [`Associations.clusters`](../src/adenosine/associations.py#L100) | Find connected public passage groups and rank them by distinct weighted uses |
+| [`Associations.pairs`](../src/adenosine/associations.py#L77) | Yield direct pair support and proofs, including weak links when requested |
+| [`Associations.related`](../src/adenosine/associations.py#L92) | Rank direct neighbors and include supporting request IDs |
+| [`Associations.clusters`](../src/adenosine/associations.py#L101) | Find connected public passage groups and rank them by distinct weighted uses |
 
 ### [cli.py](../src/adenosine/cli.py)
 
@@ -107,6 +108,10 @@ Run [the example](../examples/consolidate.py) to try one LLM reply in an in-memo
 | [`reconcile_facts`](../src/adenosine/consolidation.py#L49) | Skip same-day repeats that already have current evidence |
 | [`commit_facts`](../src/adenosine/consolidation.py#L64) | Save the linked facts and mark the passage complete in one transaction |
 | [`consolidate`](../src/adenosine/consolidation.py#L81) | Run a batch and return new state IDs |
+
+### [conversations.py](../src/adenosine/conversations.py)
+
+The CLI and live inspector share `import_conversations`. It streams Claude chat objects, validates linear message order, selects visible text blocks and deduplicates by origin within one privacy scope. See [import behavior](library.md#import-a-claude-export-for-testing).
 
 ### [lighthouse.py](../src/adenosine/lighthouse.py)
 
@@ -361,59 +366,27 @@ End-to-end MCP calls over standard input and output.
 
 ## visualization
 
-### [live.py](../visualization/live.py)
+See [Live memory inspector](../visualization/README.md) for the sample queries, startup options and storage behavior.
 
-Local HTTP server that runs real operations on a test archive, traces them and diffs the archive before and after. One worker thread owns the SQLite connection.
+### [live.py](../visualization/live.py)
 
 | Definition | What it does |
 |---|---|
-| [`short`](../visualization/live.py#L41) | Summarize an argument or result for the trace |
-| [`refs_in`](../visualization/live.py#L74) | Collect record references from arguments and results |
-| [`Tracer`](../visualization/live.py#L95) | Record nested calls, timing, SQL and touched references |
-| [`Tracer.capture`](../visualization/live.py#L105) | Open the root span for one operation |
-| [`Tracer.on_sql`](../visualization/live.py#L115) | Attach an SQL statement to the current call |
-| [`Tracer.wrap`](../visualization/live.py#L119) | Replace an instance method with a traced version |
-| [`Tracer.instrument_associations`](../visualization/live.py#L161) | Trace each new association snapshot |
-| [`collapse`](../visualization/live.py#L166) | Merge repeated sibling calls and total their SQL |
-| [`Lab`](../visualization/live.py#L215) | Own the archive, memory, clock and operation log |
-| [`Lab.load_encoder`](../visualization/live.py#L229) | Load MiniLM if weights are available |
-| [`Lab.open`](../visualization/live.py#L242) | Create the archive, load data and instrument it |
-| [`Lab.instrument`](../visualization/live.py#L258) | Wrap memory, store and encoder methods |
-| [`Lab.ingest_row`](../visualization/live.py#L272) | Import one fixture-format row |
-| [`Lab.load_corpus`](../visualization/live.py#L285) | Import a JSONL corpus in date order |
-| [`Lab.seed`](../visualization/live.py#L293) | Build synthetic sources, facts, focus and feedback |
-| [`Lab.snapshot`](../visualization/live.py#L330) | Describe every layer, link weight and cluster |
-| [`Lab.run`](../visualization/live.py#L407) | Execute one traced operation and diff the archive |
-| [`Lab.ranking`](../visualization/live.py#L432) | Order captured score breakdowns |
-| [`Lab.op_search`](../visualization/live.py#L442) | Search memory |
-| [`Lab.op_read`](../visualization/live.py#L448) | Read a record or view |
-| [`Lab.op_use`](../visualization/live.py#L451) | Record a completed request |
-| [`Lab.op_state`](../visualization/live.py#L454) | Write a dated fact |
-| [`Lab.op_focus`](../visualization/live.py#L458) | Replace L1 |
-| [`Lab.op_ingest`](../visualization/live.py#L461) | Import a source |
-| [`Lab.op_clock`](../visualization/live.py#L468) | Move the simulated date |
-| [`Lab.op_reset`](../visualization/live.py#L477) | Reload seed, corpus or empty data |
-| [`diff`](../visualization/live.py#L489) | Describe changes between two snapshots |
-| [`Hub`](../visualization/live.py#L572) | Fan out operations to event-stream clients |
-| [`make_handler`](../visualization/live.py#L597) | Serve the page, state, operations and events |
-| [`main`](../visualization/live.py#L680) | Parse options and start the local server |
+| `Lab.open`, `Lab.import_chats` | Choose the archive and stream a sample, startup export or browser upload through the conversation importer |
+| `Lab.sources`, `Lab.passages` | Page through public source metadata and L3 previews |
+| `Lab.snapshot` | Read L1, facts and usage and derive pair weights and groups with the library |
+| `Lab.run`, `diff` | Execute an operation, compare mutations and retain recent history |
+| `Tracer`, `collapse`, `Lab.ranking` | Capture calls, SQL samples and actual candidate scores |
+| `Upload`, `LocalServer`, `make_handler`, `Hub` | Stream a length-delimited upload, serve the UI, serialize archive access and broadcast results |
 
 ### [live/app.js](../visualization/live/app.js)
 
-Browser client. Posts operations and renders traces, rankings, changes and the archive.
-
 | Definition | What it does |
 |---|---|
-| [`chip`](../visualization/live/app.js#L30) | Render a clickable record reference |
-| [`bar`](../visualization/live/app.js#L36) | Render a weight bar with an optional threshold |
-| [`receive`](../visualization/live/app.js#L71) | Apply an operation result and new snapshot |
-| [`connect`](../visualization/live/app.js#L81) | Subscribe to live updates |
-| [`renderCalls`](../visualization/live/app.js#L126) | Draw the call tree |
-| [`renderRanking`](../visualization/live/app.js#L149) | Draw score breakdowns for a search |
-| [`renderChanges`](../visualization/live/app.js#L173) | List archive changes |
-| [`renderHits`](../visualization/live/app.js#L183) | Show search hits and feedback controls |
-| [`renderL2`](../visualization/live/app.js#L226) | Show clusters, link weights and facts |
-| [`renderL3`](../visualization/live/app.js#L253) | Show sources and passages |
-| [`renderGraph`](../visualization/live/app.js#L280) | Draw the feedback link graph |
-| [`highlight`](../visualization/live/app.js#L317) | Mark records returned, changed or touched |
-| [`wire`](../visualization/live/app.js#L385) | Bind forms, clock and reference clicks |
+| `run`, `receive`, `connect` | Submit actions and reconcile responses with the event stream |
+| `renderHits`, `updateFeedback`, `read` | Keep track of opened and helpful records for the active query |
+| `renderLayers`, `renderSources` | Show L3 evidence, L2 groups and facts, L1 focus and the generated directory |
+| `renderGraph`, `renderUses`, `renderOp` | Show feedback, the supporting requests and operation diagnostics |
+| `wire` | Connect the forms, history, clock and reference controls |
+
+[Inspector tests](../tests/test_live_inspector.py) cover the HTTP upload path, deduplication, public previews, ranking, feedback, revisions, context and decay.

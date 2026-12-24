@@ -1,39 +1,48 @@
-"""Live inspector: run real memory operations on a test archive and watch every call.
+"""Local Lighthouse simulation with a disposable archive by default.
 
-    python visualization/live.py            # seeded synthetic data, in RAM
-    python visualization/live.py --empty    # start with an empty archive
-    python visualization/live.py --corpus testdata/generated/calls-60-42-032674fffb0b.jsonl
+    python visualization/live.py                       # two synthetic chats
+    python visualization/live.py --conversations local/conversations.json
+    python visualization/live.py --db local/archives/test.db
 
-Serves http://127.0.0.1:8765 only. A development tool, not part of the library: it has no
-authentication and should only ever see synthetic or disposable data.
+Loopback only. No authentication. Use a test copy of any persistent archive.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import combinations, count
+from itertools import count
 import inspect
+import io
 import json
-from math import fsum
 from pathlib import Path
 import queue
-import re
 import sys
 import threading
 from time import perf_counter
-import traceback
+from urllib.parse import parse_qs
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from adenosine import InMemoryStore, Memory, MiniLM, Page, Record, SQLiteStore  # noqa: E402
+from adenosine import Memory, MiniLM, Page, Record, SQLiteStore  # noqa: E402
 from adenosine.associations import Associations, Cluster  # noqa: E402
+from adenosine.conversations import import_conversations  # noqa: E402
+from adenosine.records import day, today  # noqa: E402
+from adenosine.stores import decode  # noqa: E402
 
 STATIC = HERE / "live"
-REF = re.compile(r"^(?:ev|src|state|use|cluster):[\w:.-]+$|^L[12]$|^topic:.+$")
+DEMO = HERE / "sample-conversations.json"
+SOURCE_PAGE = 10
+PASSAGE_PAGE = 12
 START_DATE = "2026-01-20"
+
+
+def record_label(record):
+    if record.kind == "passage":
+        return f"{record.title} #{record.ref.rsplit(':', 1)[-1]}"
+    return record.title
 
 
 # --------------------------------------------------------------------------- tracing
@@ -71,40 +80,18 @@ def short(value, depth=0):
     return type(value).__name__
 
 
-def refs_in(value, found, depth=0):
-    if depth > 3:
-        return
-    if isinstance(value, str):
-        if REF.match(value):
-            found.add(value)
-    elif isinstance(value, Record):
-        found.add(value.ref)
-    elif isinstance(value, Page):
-        found.add(value.record.ref)
-    elif isinstance(value, Cluster):
-        found.add(value.ref)
-    elif isinstance(value, dict):
-        for k, v in list(value.items())[:200]:
-            refs_in(k, found, depth + 1)
-            refs_in(v, found, depth + 1)
-    elif isinstance(value, (list, tuple, set)):
-        for v in list(value)[:200]:
-            refs_in(v, found, depth + 1)
-
-
 class Tracer:
-    """Records nested calls, their timing, SQL statements and the refs they touched."""
+    """Records nested calls, their timing, SQL statements and search scores."""
 
     def __init__(self):
         self.active = False
         self.stack = []
-        self.touched = set()
         self.scores = []
 
     @contextmanager
     def capture(self, name):
         root = dict(name=name, layer="op", calls=1, ms=0.0, sql=[], children=[])
-        self.active, self.stack, self.touched, self.scores = True, [root], set(), []
+        self.active, self.stack, self.scores = True, [root], []
         start = perf_counter()
         try:
             yield root
@@ -129,8 +116,6 @@ class Tracer:
                         args=[short(a) for a in args] + [f"{k}={short(v)}" for k, v in kwargs.items()])
             tracer.stack[-1]["children"].append(span)
             tracer.stack.append(span)
-            refs_in(args, tracer.touched)
-            refs_in(kwargs, tracer.touched)
             start = perf_counter()
             try:
                 result = fn(*args, **kwargs)
@@ -138,15 +123,14 @@ class Tracer:
                 if inspect.isgenerator(result):
                     result = list(result)
                     span["result"] = short(result)
-                    refs_in(result, tracer.touched)
                     result = iter(result)
                 else:
                     span["result"] = short(result)
-                    refs_in(result, tracer.touched)
                     if name == "_associations":
                         tracer.instrument_associations(result)
                     elif name == "_score_parts":
-                        tracer.scores.append(dict(ref=args[2].ref, parts=result,
+                        tracer.scores.append(dict(ref=args[2].ref, date=args[2].date or "",
+                                                  title=record_label(args[2]), parts=result,
                                                   lexical=args[4], similarity=args[5]))
                 return result
             except Exception as error:
@@ -159,7 +143,7 @@ class Tracer:
         setattr(obj, name, traced)
 
     def instrument_associations(self, associations):
-        for name in ("clusters", "related", "_pairs"):
+        for name in ("clusters", "related", "pairs"):
             self.wrap(associations, name, "assoc")
 
 
@@ -218,41 +202,39 @@ class Lab:
     def __init__(self, args):
         self.args = args
         self.encoder = None
-        self.encoder_note = "lexical only (--lexical)" if args.lexical else ""
+        self.encoder_note = "Keyword search"
         self.now = START_DATE
         self.log = []
         self.ids = count(1)
         self.store = None
         self.memory = None
+        self.tracer = Tracer()
 
     # Setup -----------------------------------------------------------------
     def load_encoder(self):
-        if self.args.lexical:
+        if self.args.lexical or not self.args.model_dir:
             return
-        for folder in [self.args.model_dir, ROOT / "local/models", ROOT / ".models"]:
-            if folder and (Path(folder) / "model.onnx").exists() and (Path(folder) / "tokenizer.json").exists():
-                try:
-                    self.encoder = MiniLM(folder)
-                    self.encoder_note = f"MiniLM from {Path(folder).name}"
-                except ImportError:
-                    self.encoder_note = "embedding dependencies missing: lexical only"
-                return
-        self.encoder_note = "no model found: lexical only"
+        self.encoder = MiniLM(self.args.model_dir)
+        self.encoder_note = "MiniLM + keywords"
+        for name in ("encode", "similarities"):
+            self.tracer.wrap(self.encoder, name, "encoder")
 
     def open(self, mode):
         if self.store is not None:
             self.store.close()
-        self.tracer = Tracer()
-        self.now = START_DATE
-        if self.args.db:
-            self.store = SQLiteStore(self.args.db, self.encoder)
-        else:
-            self.store = InMemoryStore(self.encoder)
+        self.mode = "database" if self.args.db else mode
+        self.now = START_DATE if mode in ("seed", "corpus") else today()
+        self.import_report = None
+        self.log.clear()
+        self.store = SQLiteStore(self.args.db or ":memory:", self.encoder)
         self.memory = Memory(self.store, author="inspector", clock=lambda: self.now)
         if mode == "seed":
             self.seed()
         elif mode == "corpus":
             self.load_corpus(self.args.corpus)
+        elif mode == "demo":
+            with DEMO.open(encoding="utf-8") as stream:
+                self.import_chats(stream)
         self.instrument()
 
     def instrument(self):
@@ -265,9 +247,18 @@ class Lab:
         for name in ("get", "put", "ingest", "evidence", "remember", "uses", "is_current",
                      "states_on", "conflict", "states", "candidates", "_save", "_embed", "_index"):
             t.wrap(self.store, name, "store")
-        if self.encoder is not None:
-            for name in ("encode", "similarities"):
-                t.wrap(self.encoder, name, "encoder")
+
+    def import_chats(self, stream):
+        """Use the CLI's streaming importer. Never put raw exports into the operation log."""
+        self.import_report = None
+        try:
+            self.import_report = import_conversations(self.store, stream)
+            return self.import_report
+        finally:
+            # Even a malformed array may already have committed complete chats.
+            latest, = self.store.db.execute(
+                "SELECT max(day) FROM catalog WHERE kind='source' AND privacy IS NULL").fetchone()
+            self.now = max(self.now, latest or self.now)
 
     def ingest_row(self, row, ids=None):
         replaces = None
@@ -326,117 +317,132 @@ class Lab:
         self.now = START_DATE
         m.write("L1", "Prepare the March launch: confirm budget and guest transport.")
 
-    # Snapshot ----------------------------------------------------------------
+    # Browse a bounded window of public evidence, including on a large disk archive.
+    def passages(self, source, offset=0, limit=PASSAGE_PAGE):
+        rows = self.store.db.execute("""
+            SELECT m.data, d.ref IS NOT NULL
+            FROM catalog c JOIN memory m ON m.ref=c.ref
+            LEFT JOIN consolidated d ON d.ref=c.ref
+            WHERE c.parent=? AND c.privacy IS NULL
+            ORDER BY c.rowid LIMIT ? OFFSET ?""", (source, limit, offset))
+        result = []
+        for i, (data, done) in enumerate(rows, offset):
+            p = decode(data)
+            result.append(dict(ref=p.ref, index=i, speaker=p.speaker, text=p.content[:320],
+                               start=p.start, end=p.end, consolidated=bool(done)))
+        return result
+
+    def sources(self, offset=0):
+        rows = self.store.db.execute("""
+            SELECT m.data, (SELECT count(*) FROM catalog p WHERE p.parent=c.ref AND p.privacy IS NULL)
+            FROM catalog c JOIN memory m ON m.ref=c.ref
+            WHERE c.kind='source' AND c.privacy IS NULL
+            ORDER BY c.rowid DESC LIMIT ? OFFSET ?""", (SOURCE_PAGE, offset))
+        sources = []
+        for data, size in rows:
+            r = decode(data)
+            sources.append(dict(ref=r.ref, title=r.title, date=r.date, media=r.media,
+                                origin=r.origin, fidelity=r.fidelity, topics=r.topics,
+                                replaces=r.replaces, current=self.store.is_current(r.ref),
+                                size=size, passages=self.passages(r.ref, limit=3)))
+        return sources
+
     def snapshot(self):
         store, m = self.store, self.memory
-        labels, sources, states, notes = {}, [], [], []
-        records = list(store.records())
-        by_source = {}
-        titles = {}
-        for r in records:
-            if r.kind == "source":
-                titles[r.title] = titles.get(r.title, 0) + 1
-        consolidated = {r for r, in store.db.execute("SELECT ref FROM consolidated")}
-        for r in records:
-            if r.kind == "passage":
-                by_source.setdefault(r.source, []).append(r)
-        for r in records:
-            if r.kind == "source":
-                # Revisions usually keep their title. Tell versions apart by date.
-                labels[r.ref] = title = r.title if titles[r.title] == 1 else f"{r.title} ({r.date})"
-                kids = sorted(by_source.get(r.ref, []), key=lambda x: x.start or 0)
-                passages = []
-                for i, x in enumerate(kids):
-                    labels[x.ref] = f"{title} #{i}"
-                    passages.append(dict(ref=x.ref, index=i, speaker=x.speaker, text=x.content[:600],
-                                         current=store.is_current(x.ref), consolidated=x.ref in consolidated))
-                sources.append(dict(ref=r.ref, title=r.title, date=r.date, media=r.media,
-                                    fidelity=r.fidelity, topics=list(r.topics), people=list(r.people),
-                                    replaces=r.replaces, current=store.is_current(r.ref),
-                                    passages=passages))
-            elif r.kind == "state":
-                f = m._flags(r, "9999-12-31")  # wrappers pass straight through outside capture()
-                labels[r.ref] = r.content if len(r.content) <= 48 else r.content[:47] + "…"
-                states.append(dict(ref=r.ref, topic=r.topics[0], item=r.item, fact=r.fact,
-                                   content=r.content, date=r.date, author=r.author,
-                                   evidence=list(r.evidence), flags=list(f.flags)))
-            elif r.kind == "note":
-                labels[r.ref] = r.ref
-                notes.append(dict(ref=r.ref, content=r.content[:400], date=r.date))
-        sources.sort(key=lambda s: (s["date"] or "", s["title"]))
-        states.sort(key=lambda s: (s["topic"].casefold(), s["item"].casefold(), s["fact"].casefold(),
-                                   s["date"] or ""))
+        counts = dict(store.db.execute(
+            "SELECT kind,count(*) FROM catalog WHERE privacy IS NULL GROUP BY kind"))
+        sources = self.sources()
+        labels = {}
+        for src in sources:
+            labels[src["ref"]] = src["title"]
+            for p in src["passages"]:
+                labels[p["ref"]] = f"{src['title']} #{p['index']}"
+        states = []
+        for r in store.states(None, history=True):
+            labels[r.ref] = short(r.content)
+            states.append(dict(ref=r.ref, topic=r.topics[0], item=r.item, fact=r.fact,
+                               content=r.content, date=r.date, author=r.author,
+                               evidence=r.evidence, flags=m._flags(r, "9999-12-31").flags))
 
-        policy = m._policy
-        assoc = Associations(store, self.now, policy)
+        assoc = m._associations()
+        policy = assoc.policy
         uses = []
         for key, event in assoc.events.items():
             labels[key] = event["question"]
-            uses.append(dict(ref=key, question=event["question"], date=event["date"],
-                             looked_up=event["looked_up"], helpful=event["helpful"],
-                             author=event.get("author"), weight=assoc.weights[key]))
-        # All co-use pairs, including those still below the promotion threshold.
-        proofs = {}
-        for key, event in assoc.events.items():
-            for pair in combinations(sorted(set(event["helpful"])), 2):
-                proofs.setdefault(pair, []).append(key)
-        edges = []
-        for (a, b), keys in proofs.items():
-            support = fsum(assoc.weights[k] for k in keys)
-            edges.append(dict(a=a, b=b, support=support, uses=keys,
-                              promoted=support >= policy.min_support))
-        edges.sort(key=lambda e: -e["support"])
+            uses.append(dict(ref=key, weight=assoc.weights[key], **event))
+        counts["use"] = len(uses)
         clusters = []
+        members = set()
         for c in assoc.clusters():
             labels[c.ref] = c.title
-            clusters.append(dict(ref=c.ref, title=c.title, members=list(c.members), uses=list(c.uses),
+            members.update(c.members)
+            clusters.append(dict(ref=c.ref, title=c.title, members=list(c.members), uses=c.uses,
                                  strength=c.strength, last=c.last_activated))
+        edges = []
+        for (a, b), support, keys in assoc.pairs(include_weak=True):
+            # Above-threshold links to facts or obsolete passages do not form L2 groups.
+            strong = support >= policy.min_support
+            edges.append(dict(a=a, b=b, support=support, uses=keys, strong=strong,
+                              promoted=strong and a in members and b in members))
+        edges.sort(key=lambda e: -e["support"])
         l1 = store.get("L1")
-        context, directory = m._context()
-        audit = dict(store.db.execute("SELECT kind,count(*) FROM catalog GROUP BY kind"))
-        audit["use"] = len(uses)
-        return dict(now=self.now, policy=dict(min_support=policy.min_support,
-                                              half_life_days=policy.half_life_days),
-                    encoder=self.encoder_note, counts=audit, labels=labels, sources=sources,
-                    states=states, notes=notes, uses=uses, edges=edges, clusters=clusters,
-                    l1=dict(content=context.content, stored=l1.content if l1 else "",
-                            evidence=list(context.evidence), flags=list(context.flags),
-                            directory=list(directory)))
+        context = m.read("L1")
+        # Resolve citations outside the preview window without scanning the archive.
+        refs = {ref for u in uses for ref in u["looked_up"]}
+        refs.update(ref for s in states for ref in s["evidence"])
+        refs.update(context.record.evidence)
+        for ref in refs - labels.keys():
+            r = store.get(ref)
+            if r and not r.private_topic and r.title:
+                labels[ref] = record_label(r)
+        return dict(now=self.now, mode=self.mode, persistent=bool(self.args.db),
+                    imported=self.import_report, sourcePage=SOURCE_PAGE,
+                    policy=dict(min_support=policy.min_support, half_life_days=policy.half_life_days),
+                    encoder=self.encoder_note, semantic=self.encoder is not None,
+                    counts=counts, labels=labels, sources=sources,
+                    states=states, uses=uses, edges=edges, clusters=clusters,
+                    l1=dict(content=context.record.content, stored=l1.content if l1 else "",
+                            evidence=context.record.evidence, flags=context.record.flags,
+                            directory=context.directory))
 
     # Operations --------------------------------------------------------------
-    def run(self, op, params):
-        before = self.snapshot()
-        entry = dict(id=next(self.ids), op=op, params=params, now=self.now)
+    def run(self, op, params, *, stream=None):
         handler = getattr(self, "op_" + op, None)
-        if handler is None:
+        if handler is None and op != "conversations":
             raise ValueError(f"Unknown operation {op}")
+        before = None if op in ("read", "search") else self.snapshot()
+        entry = dict(id=next(self.ids), op=op, params=params, now=self.now)
+        # Bulk operations can issue millions of SQL statements. Keep just the report.
+        bulk = op in ("conversations", "reset")
         with self.tracer.capture(op) as root:
+            self.tracer.active = not bulk
             try:
-                entry["result"] = handler(**params)
+                if op == "conversations":
+                    if stream is None or params:
+                        raise ValueError("Send a JSON array to /api/conversations")
+                    entry["result"] = self.import_chats(stream)
+                    self.mode = "database" if self.args.db else "conversations"
+                else:
+                    entry["result"] = handler(**params)
                 entry["ok"] = True
-            except Exception as error:  # report every failure to the UI, as the agent would see it
+            except Exception as error:
                 entry["ok"] = False
                 entry["error"] = f"{type(error).__name__}: {error}"
-                if not isinstance(error, (ValueError, KeyError, PermissionError, TypeError)):
-                    entry["traceback"] = traceback.format_exc(limit=6)
         entry["trace"] = collapse(root)
         entry["ms"] = root["ms"]
-        entry["touched"] = sorted(self.tracer.touched)
         entry["scores"] = self.ranking(entry) if op == "search" else []
         after = self.snapshot()
-        entry["changes"] = diff(before, after)
+        entry["changes"] = diff(before, after) if before else []
         self.log.append(entry)
-        del self.log[:-200]
+        del self.log[:-60]
         return entry, after
 
     def ranking(self, entry):
         returned = [h["record"]["ref"] for h in (entry.get("result") or {}).get("direct", [])]
-        rows = []
-        for s in self.tracer.scores:
-            rows.append(dict(ref=s["ref"], parts=s["parts"], total=sum(s["parts"].values()),
-                             lexical=s["lexical"], similarity=s["similarity"],
-                             returned=s["ref"] in returned))
-        rows.sort(key=lambda r: -r["total"])
+        rows = [dict(s, total=sum(s["parts"].values()), returned=s["ref"] in returned)
+                for s in self.tracer.scores]
+        rows.sort(key=lambda r: r["ref"])
+        rows.sort(key=lambda r: (r["total"], r["date"]), reverse=True)
         return rows
 
     def op_search(self, query, limit=5, kind=None, semantic=True, suggest=True, as_of=None, history=False):
@@ -468,19 +474,19 @@ class Lab:
     def op_clock(self, date=None, days=0):
         from datetime import date as Date, timedelta
         if date:
-            Date.fromisoformat(date)
-            self.now = date
+            self.now = day(date)
         else:
             self.now = (Date.fromisoformat(self.now) + timedelta(days=int(days))).isoformat()
         return dict(now=self.now)
 
-    def op_reset(self, mode="seed"):
+    def op_reset(self, mode="demo"):
+        if mode not in ("empty", "demo", "seed", "corpus"):
+            raise ValueError("Unknown reset mode")
         if self.args.db:
             raise PermissionError("Reset is disabled for an on-disk archive")
         if mode == "corpus" and not self.args.corpus:
             raise ValueError("Start the server with --corpus to load one")
         self.open(mode)
-        self.log.clear()
         return dict(mode=mode, now=self.now)
 
 
@@ -496,10 +502,14 @@ def diff(before, after):
 
     if before["now"] != after["now"]:
         add("clock", f"Clock {before['now']} → {after['now']}", [])
+    added = after["counts"].get("source", 0) - before["counts"].get("source", 0)
+    if added > SOURCE_PAGE:
+        passages = after["counts"].get("passage", 0) - before["counts"].get("passage", 0)
+        add("added", f"{added} L4 sources and {passages} L3 passages. Showing the latest {SOURCE_PAGE}.", [])
     old = {s["ref"]: s for s in before["sources"]}
     for s in after["sources"]:
         if s["ref"] not in old:
-            add("added", f"L4 source '{s['title']}' with {len(s['passages'])} L3 passages",
+            add("added", f"L4 source '{s['title']}' with {s['size']} L3 passages",
                 [s["ref"], *(p["ref"] for p in s["passages"])])
         elif old[s["ref"]]["current"] and not s["current"]:
             add("moved", f"Source '{s['title']}' ({s['date']}) and its passages became historical",
@@ -525,11 +535,13 @@ def diff(before, after):
         a, b = (name.get(r, r) for r in key)
         if prior is None:
             add("weight", f"New link {a} ↔ {b}: support {e['support']:.2f}"
-                + (" — promoted" if e["promoted"] else f" (needs {after['policy']['min_support']})"), key)
-        elif abs(prior["support"] - e["support"]) > 1e-9:
+                + (" — promoted" if e["promoted"] else " — outside L2" if e["strong"]
+                   else f" (needs {after['policy']['min_support']})"), key)
+        elif prior["promoted"] != e["promoted"] or abs(prior["support"] - e["support"]) > 1e-9:
             change = ""
             if e["promoted"] != prior["promoted"]:
-                change = " — promoted into L2" if e["promoted"] else " — fell below threshold"
+                change = (" — promoted into L2" if e["promoted"] else
+                          " — no longer eligible" if e["strong"] else " — fell below threshold")
             add("weight", f"Link {a} ↔ {b}: {prior['support']:.2f} → {e['support']:.2f}{change}", key)
     old_clusters = {c["ref"]: c for c in before["clusters"]}
     new_clusters = {c["ref"]: c for c in after["clusters"]}
@@ -558,7 +570,7 @@ def diff(before, after):
     for ref, c in old_clusters.items():
         if ref not in new_clusters and ref not in accounted:
             add("removed", f"Cluster dissolved: {c['title']} ({len(c['members'])} passages)", [ref, *c["members"]])
-    if before["l1"]["stored"] != after["l1"]["stored"]:
+    if (before["l1"]["stored"], before["l1"]["evidence"]) != (after["l1"]["stored"], after["l1"]["evidence"]):
         add("moved", "L1 focus replaced", ["L1"])
     gone = set(before["l1"]["directory"]) - set(after["l1"]["directory"])
     came = set(after["l1"]["directory"]) - set(before["l1"]["directory"])
@@ -568,6 +580,25 @@ def diff(before, after):
 
 
 # --------------------------------------------------------------------------- HTTP
+
+class Upload(io.RawIOBase):
+    """Let the streaming JSON decoder see EOF at Content-Length, not socket close."""
+    def __init__(self, reader, length):
+        self.reader = reader
+        self.remaining = length
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.remaining:
+            return 0
+        n = self.reader.readinto(memoryview(buffer)[:self.remaining])
+        if not n:
+            raise ValueError("Incomplete upload")
+        self.remaining -= n
+        return n
+
 
 class Hub:
     def __init__(self):
@@ -591,12 +622,33 @@ class Hub:
                 try:
                     q.put_nowait(data)
                 except queue.Full:
+                    # Drop old updates. Signal a reconnect to fetch a consistent snapshot.
                     self.clients.discard(q)
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    q.put_nowait(None)
+
+
+class LocalServer(ThreadingHTTPServer):
+    # SO_REUSEADDR can let two processes share a live port on Windows.
+    allow_reuse_address = sys.platform != "win32"
+
+    def __init__(self, port, lab, worker):
+        super().__init__(("127.0.0.1", port), None)
+        self.RequestHandlerClass = make_handler(lab, worker, Hub(), self.server_port)
 
 
 def make_handler(lab, worker, hub, port):
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
+
+    def execute(op, params, stream=None):
+        entry, snap = lab.run(op, params, stream=stream)
+        message = dict(type="op", entry=entry, snapshot=snap)
+        hub.publish(message)
+        return message
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -608,8 +660,13 @@ def make_handler(lab, worker, hub, port):
             self.send_header("Content-Type", kind + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except ConnectionError:
+                pass  # A tab closed while the worker was finishing its request.
 
         def guard(self):
             # Refuse DNS-rebinding hosts. Cross-site JSON posts fail the CORS preflight.
@@ -621,10 +678,25 @@ def make_handler(lab, worker, hub, port):
         def do_GET(self):
             if not self.guard():
                 return
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            if path == "/favicon.ico":
+                return self.send(204, b"")
             if path == "/api/state":
-                snap = worker.submit(lab.snapshot).result()
-                return self.send(200, dict(snapshot=snap, log=lab.log[-60:]))
+                state = worker.submit(lambda: dict(snapshot=lab.snapshot(), log=lab.log.copy()))
+                return self.send(200, state.result())
+            if path in ("/api/sources", "/api/passages"):
+                args = parse_qs(query)
+                try:
+                    offset = int(args.get("offset", ["0"])[0])
+                    if not 0 <= offset < 2**63:
+                        raise ValueError("Expected a nonnegative offset")
+                    if path == "/api/sources":
+                        rows = worker.submit(lab.sources, offset)
+                    else:
+                        rows = worker.submit(lab.passages, args["source"][0], offset)
+                    return self.send(200, rows.result())
+                except (KeyError, ValueError) as error:
+                    return self.send(400, {"error": str(error)})
             if path == "/api/events":
                 return self.stream()
             name = "index.html" if path == "/" else path.lstrip("/")
@@ -636,21 +708,27 @@ def make_handler(lab, worker, hub, port):
         def do_POST(self):
             if not self.guard():
                 return
-            if self.path != "/api/op" or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                return self.send(400, {"error": "expected JSON at /api/op"})
+            if self.path not in ("/api/op", "/api/conversations") or self.headers.get_content_type() != "application/json":
+                return self.send(400, {"error": "Expected JSON at /api/op or /api/conversations"})
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                op, params = body["op"], body.get("params") or {}
-                if not isinstance(params, dict):
-                    raise ValueError("params must be an object")
-            except (ValueError, KeyError) as error:
-                return self.send(400, {"error": str(error)})
-            try:
-                entry, snap = worker.submit(lab.run, op, params).result()
+                length = int(self.headers.get("Content-Length", 0))
+                if length <= 0:
+                    raise ValueError("Expected a nonempty body")
+                self.connection.settimeout(30)
+                if self.path == "/api/conversations":
+                    raw = Upload(self.rfile, length)
+                    with io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8-sig") as stream:
+                        message = worker.submit(execute, "conversations", {}, stream).result()
+                else:
+                    if length > 2**20:
+                        raise ValueError("Use /api/conversations for large exports")
+                    body = json.loads(self.rfile.read(length))
+                    op, params = body["op"], body.get("params", {})
+                    if not isinstance(op, str) or not isinstance(params, dict):
+                        raise ValueError("Expected an operation name and parameters")
+                    message = worker.submit(execute, op, params).result()
             except Exception as error:
                 return self.send(400, {"error": f"{type(error).__name__}: {error}"})
-            message = dict(type="op", entry=entry, snapshot=snap)
-            hub.publish(message)
             self.send(200, message)
 
         def stream(self):
@@ -665,6 +743,8 @@ def make_handler(lab, worker, hub, port):
                 while True:
                     try:
                         data = q.get(timeout=15)
+                        if data is None:
+                            return
                         self.wfile.write(f"data: {data}\n\n".encode())
                     except queue.Empty:
                         self.wfile.write(b": ping\n\n")
@@ -680,11 +760,15 @@ def make_handler(lab, worker, hub, port):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--empty", action="store_true", help="Start with an empty in-memory archive")
-    p.add_argument("--corpus", type=Path, help="Load a JSONL corpus (benchmark fixture format)")
-    p.add_argument("--db", type=Path, help="Inspect an existing archive file. Writes are real.")
-    p.add_argument("--model-dir", type=Path, help="MiniLM folder (defaults: local/models, .models)")
-    p.add_argument("--lexical", action="store_true", help="Skip the embedding model")
+    data = p.add_mutually_exclusive_group()
+    data.add_argument("--empty", action="store_true", help="Start with an empty in-memory archive")
+    data.add_argument("--seed", action="store_true", help="Start with synthetic facts, focus and feedback")
+    data.add_argument("--conversations", type=Path, help="Import a Claude conversations.json export in memory")
+    data.add_argument("--corpus", type=Path, help="Load a JSONL corpus (benchmark fixture format)")
+    data.add_argument("--db", type=Path, help="Inspect an existing archive file. Writes are real.")
+    model = p.add_mutually_exclusive_group()
+    model.add_argument("--model-dir", type=Path, help="Opt in to MiniLM with a local model folder")
+    model.add_argument("--lexical", action="store_true", help="Use keyword search (default)")
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
     if args.db and not args.db.is_file():
@@ -692,25 +776,35 @@ def main(argv=None):
 
     lab = Lab(args)
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive")
-    mode = "empty" if args.empty or args.db else "corpus" if args.corpus else "seed"
+    mode = "seed" if args.seed else "corpus" if args.corpus else "demo"
+    if args.empty or args.db or args.conversations:
+        mode = "empty"
 
     def setup():
         lab.load_encoder()
         lab.open(mode)
+        if args.conversations:
+            with args.conversations.open(encoding="utf-8-sig") as stream:
+                entry, _ = lab.run("conversations", {}, stream=stream)
+            if not entry["ok"]:
+                raise ValueError(entry["error"])
+        if lab.import_report:
+            print(json.dumps(lab.import_report))
 
-    worker.submit(setup).result()
-    hub = Hub()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(lab, worker, hub, args.port))
-    server.daemon_threads = True
-    print(f"Adenosine live inspector: http://127.0.0.1:{args.port}  ({mode}; {lab.encoder_note})")
-    print("Press Ctrl+C to stop.")
     try:
-        server.serve_forever()
+        with LocalServer(args.port, lab, worker) as server:
+            worker.submit(setup).result()
+            print(f"Adenosine live inspector: http://127.0.0.1:{server.server_port}  ({lab.mode}; {lab.encoder_note})")
+            print("Press Ctrl+C to stop.")
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
+    except (OSError, ValueError, ImportError) as error:
+        p.error(str(error))
     finally:
-        server.server_close()
-        worker.shutdown(wait=False)
+        if lab.store is not None:
+            worker.submit(lab.store.close).result()
+        worker.shutdown()
 
 
 if __name__ == "__main__":

@@ -1,55 +1,52 @@
-# Adenosine visualization
+# Live memory inspector
 
-## Live inspector
-
-A working view of the real memory code. Every button runs an actual `Memory` or `SQLiteStore`
-call against a test archive, and the page shows what was called, how candidates were weighted,
-and what changed.
+Run the inspector from the repository root. It uses the local Adenosine library and a loopback HTTP server. No Lighthouse account, remote API or LLM is needed.
 
 ```powershell
-.venv\Scripts\python visualization\live.py
+.venv\Scripts\python.exe visualization\live.py
 ```
 
-Then open <http://127.0.0.1:8765>. Options:
+Open [the inspector](http://127.0.0.1:8765). A fresh demo imports [two synthetic chats](sample-conversations.json) through [the conversation importer](../src/adenosine/conversations.py). All four passages are in L3. L2 and L1 start empty.
 
-| Flag | Effect |
+## Test the learning loop
+
+1. Run the first suggested query. Check **Helpful** on both assistant replies and choose **Record use**. The L2 panel shows one link at 1.00 support, below the default threshold of 1.25.
+2. Choose **Try the second question** and repeat with the same two passages. Two fresh uses give the pair 2.00 support. A group appears in L2 and the generated L1 directory. Open its references to check the evidence.
+3. Choose **+90d**. Support halves to 1.00, so the group disappears. The original passages remain searchable.
+4. Choose **Cite in fact** on a result. Enter a topic, item, attribute and statement to write a dated L2 fact. Claude exports use model fidelity, so their facts are marked unconfirmed. **Link to focus** lets you edit the shared L1 focus and cite evidence. The generated directory stays separate.
+
+Searching never reinforces a result. While a query is active, reading a stable record or checking **Helpful** adds it to the opened set. Only checked IDs earn credit when you record the request. Read individual members of a group to rate them. Running another search starts a new request. The **All records** option allows learned suggestions when date and history filters are off.
+
+## Use a conversation export
+
+For a fresh in-memory archive of your own, stop the original server with Ctrl+C and run the following command.
+
+```powershell
+.venv\Scripts\python.exe visualization\live.py --conversations local\conversations.json
+```
+
+You can also open **Import** in the running inspector, choose **Start with an empty archive** to remove the sample chats, then select a JSON file. Otherwise imports add to the current archive. The browser sends the file to the loopback server. The server streams it through the same importer as `adenosine import-conversations`. It never takes a file path from the browser. Check **Import** for the counts of imported, duplicate, changed, branched, empty and invalid chats.
+
+The importer commits each complete chat separately. After a malformed file or interruption, fix the export and retry. Existing IDs, including changed ones, are skipped. The original upload is excluded from operation history. Visible chat text, queries, results and SQL samples are accessible to local users of this unauthenticated server. Use test data on a trusted machine. All tabs share the archive. The inspector works in the public scope.
+
+## What corresponds to Lighthouse
+
+The inspector uses a Claude export as a stand-in for host capture. [Lighthouse's real adapter](../src/adenosine/lighthouse.py) reads a pinned transcript revision. Both capture paths use `SQLiteStore.ingest` to create immutable L4 sources and indexed L3 passages. The inspector calls the same `Memory.search`, `read` and `write` methods a host would use. You supply relevance judgments, facts and focus. No automatic fact extraction runs. See [integration details](../docs/library.md) and [association rules](../docs/architecture.md#learned-l2-groups).
+
+Use **Evidence** for paged source previews, offsets and adjacent passages. **Graph** shows the current query and weighted links. **Uses** shows the feedback behind those links. Choose a history entry to inspect its changes, ranking, calls and JSON. Bulk imports keep a summary in place of per-passage SQL traces. The server keeps the latest 60 operations in memory and publishes updates to connected tabs.
+
+## Startup options
+
+| Option | Behavior |
 | --- | --- |
-| *(none)* | In-memory archive seeded with synthetic data: the benchmark fixtures, four launch and hiring chats, dated facts (one superseded, one same-day conflict), L1 focus and three earlier uses that form one cluster |
-| `--empty` | Start from an empty in-memory archive |
-| `--corpus FILE.jsonl` | Load a corpus in the fixture format, e.g. one from `testdata/generated/` |
-| `--db FILE` | Open an existing archive. **Writes are real**, so only use a copy |
-| `--lexical` | Skip the embedding model. Otherwise MiniLM loads from `--model-dir`, `local/models` or `.models` if present |
-| `--port N` | Default 8765. The server only binds to 127.0.0.1 |
+| No data option | Two sample chats in memory |
+| `--empty` | Blank in-memory archive |
+| `--conversations FILE` | Claude JSON array imported into memory |
+| `--seed` | Original synthetic fixtures with existing groups, facts and focus |
+| `--corpus FILE` | Benchmark JSONL loaded in date order |
+| `--db FILE` | Existing Adenosine test archive. **Imports, feedback, facts and focus persist.** Reset is disabled. Use a copy. |
+| `--model-dir DIR` | Enable local MiniLM embeddings. Opening an archive indexes missing vectors synchronously. |
+| `--lexical` | Keyword search only, the default |
+| `--port N` | Listen on 127.0.0.1, default port 8765 |
 
-### Layout
-
-- **Actions** (left) — Search, Read, Feedback (record a use), Ingest, Fact (write a dated state), Focus (replace L1).
-  After a search, tick the results that helped and press **Record use** to reinforce them together.
-  Use **cite** on any passage to add it to the evidence of a fact, focus or feedback.
-- **Operation** (middle) — the selected call:
-  - **Calls**: the nested call tree across `memory.*`, `store.*`, `assoc.*` and `encoder.*`, with time,
-    SQL statement counts and, on click, sample arguments, results and the SQL itself. Repeated calls are merged (×N).
-  - **Ranking**: every search candidate with its score split into the weighted parts
-    (coverage, lexical, semantic, phrase, original, verbatim, state), showing which made the top *k*.
-  - **Changes**: a plain-language diff of the archive: new records, link weights moving, links promoted
-    or falling below threshold, clusters forming, growing or dissolving, facts becoming historical, stale or conflicting.
-  - **Result**: the raw JSON an agent would receive.
-- **Archive** (right) — L1 focus and generated directory; L2 clusters, all links with support against the
-  promotion threshold, dated facts with flags; L3/L4 sources and passages; uses with decay weight; a link graph.
-  Rows are highlighted by the selected operation: orange = returned, green = added or changed, blue = touched by calls.
-- **Clock** (top) — the simulated date that all feedback weights decay against. Jump +1/+7/+30/+90 days to
-  watch clusters fade (support halves every 90 days; links promote at 1.25 by default).
-- **History** (bottom) — every operation this session. Click one to inspect it again. Other open tabs update live.
-
-Click any reference chip to read that record, which is traced like any other call.
-
-### How it works
-
-[live.py](live.py) is a standard-library HTTP server. A single worker thread owns the SQLite connection.
-Tracing wraps the instance methods of one `Memory`, its `SQLiteStore`, each `Associations` snapshot and
-the encoder, and attaches SQL statements via `sqlite3`'s trace callback. Library code is unchanged apart
-from `Memory._score_parts`, which exposes the existing ranking terms. Snapshots before and after each
-operation produce the diff. Updates stream to the page over server-sent events.
-
-It is a development tool with no authentication. It refuses non-local `Host` headers and requires JSON
-posts, so other websites cannot drive it. Keep real personal or client data out of it.
+Pick one data option. In-memory changes last until reset or shutdown. The simulated clock controls feedback aging and default write dates. Use **Options → As of** to filter searches by date.

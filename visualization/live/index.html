@@ -3,152 +3,161 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Live inspector · Adenosine</title>
+  <title>Adenosine · Memory inspector</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="top">
-    <div class="brand"><b>adenosine</b> live inspector</div>
+  <header>
+    <div class="brand"><svg width="26" height="28" viewBox="0 0 26 28" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+      <path d="M13 2 25 8 13 14 1 8Z" fill="currentColor"/><path d="m1 14 12 6 12-6M1 20l12 6 12-6"/>
+    </svg>Adenosine</div>
+    <span id="live" role="status">Connecting</span>
+    <span id="mode"></span>
     <div class="clock">
-      <span class="muted">Clock</span>
-      <input type="date" id="now" title="Simulated date. Feedback decays with age.">
-      <button data-days="1">+1d</button>
-      <button data-days="7">+7d</button>
-      <button data-days="30">+30d</button>
-      <button data-days="90">+90d</button>
+      <label>Clock <input type="date" id="now" aria-label="Simulated date"></label>
+      <button data-days="7">+7d</button><button data-days="90">+90d</button>
     </div>
-    <div id="policy" class="muted"></div>
-    <div id="counts" class="counts"></div>
-    <div class="spacer"></div>
-    <button id="reset-seed" title="Reload the synthetic test data">Reset · seed</button>
-    <button id="reset-empty" title="Start from an empty archive">Reset · empty</button>
-    <span id="live" class="live" title="Live event stream">●</span>
+    <select id="reset" aria-label="Reset in-memory archive">
+      <option value="">Reset…</option><option value="demo">Sample chats</option>
+      <option value="empty">Empty archive</option><option value="seed">Seeded archive</option>
+    </select>
   </header>
 
   <main>
-    <!-- 1. Actions: every button runs a real call against the archive -->
     <section class="panel actions">
-      <nav class="tabs" data-group="action">
-        <button data-tab="search" class="on">Search</button>
+      <nav data-group="action" aria-label="Actions">
+        <button data-tab="search" class="on">Test query</button>
+        <button data-tab="import">Import</button>
+        <button data-tab="state">Add fact</button>
+        <button data-tab="focus">Edit focus</button>
         <button data-tab="read">Read</button>
-        <button data-tab="use">Feedback</button>
-        <button data-tab="ingest">Ingest</button>
-        <button data-tab="state">Fact</button>
-        <button data-tab="focus">Focus</button>
       </nav>
 
-      <form data-pane="search" class="pane on" id="f-search">
-        <input name="query" placeholder="Ask the memory…  e.g. how do guests reach the launch?" autocomplete="off" required>
-        <div class="row">
-          <label>limit <input name="limit" type="number" min="1" max="20" value="5"></label>
-          <label>kind <select name="kind"><option value="">any</option><option>passage</option><option>source</option><option>state</option><option>note</option><option>cluster</option></select></label>
-          <label>as of <input name="as_of" type="date"></label>
-        </div>
-        <div class="row">
-          <label><input type="checkbox" name="semantic" checked> semantic</label>
-          <label><input type="checkbox" name="suggest" checked> learned suggestion</label>
-          <label><input type="checkbox" name="history"> include history</label>
-          <button class="primary">Search</button>
-        </div>
+      <div class="pane on" data-pane="search">
+        <form id="f-search">
+          <div class="row">
+            <input name="query" aria-label="Test query" placeholder="Search the archive…" autocomplete="off" maxlength="500" required>
+            <button class="primary">Search</button>
+          </div>
+          <div class="row hint">
+            <span id="encoder"></span>
+            <select name="kind" aria-label="Record type">
+              <option value="passage">L3 passages</option><option value="">All records</option>
+              <option value="cluster">L2 groups</option><option value="state">L2 facts</option>
+              <option value="source">L4 sources</option><option value="note">Notes</option>
+            </select>
+            <button type="button" id="filters" aria-expanded="false">Options</button>
+          </div>
+          <div id="options" hidden>
+            <div class="row">
+              <label>Limit <input name="limit" type="number" min="1" max="20" value="5"></label>
+              <label>As of <input name="as_of" type="date"></label>
+              <label><input type="checkbox" name="history"> History</label>
+              <label><input type="checkbox" name="semantic" checked> Semantic</label>
+              <label><input type="checkbox" name="suggest" checked> Learned suggestion</label>
+            </div>
+            <p class="hint">Suggestions are available for all-record searches without a date or history.</p>
+          </div>
+        </form>
         <div id="hits"></div>
-      </form>
+        <div id="feedback" hidden>
+          <div class="row"><b id="selection"></b><button class="primary" id="record-use">Record use</button></div>
+          <div id="extra"></div>
+          <p class="hint" id="feedback-note"></p>
+        </div>
+      </div>
 
-      <form data-pane="read" class="pane" id="f-read">
-        <input name="ref" placeholder="L1, L2, topic:Launch, cluster:…, ev:…, links:ev:…, use:…" value="L2" required>
-        <div class="row">
-          <label>as of <input name="as_of" type="date"></label>
-          <label><input type="checkbox" name="history"> history</label>
-          <button class="primary">Read</button>
-        </div>
-        <div class="quick" id="quick-read"></div>
-        <p class="hint">Tip: click any reference chip anywhere to read it.</p>
-      </form>
-
-      <form data-pane="use" class="pane" id="f-use">
-        <input name="question" placeholder="The completed question" required>
-        <label class="block">looked up (refs, one per line)<textarea name="looked_up" rows="4"></textarea></label>
-        <label class="block">helpful (subset of looked up)<textarea name="helpful" rows="3"></textarea></label>
-        <div class="row"><button class="primary">Record use</button></div>
-        <p class="hint">Helpful passages marked together on the same request form weighted links. A link
-          whose decayed support reaches the threshold is promoted into an L2 cluster.</p>
-      </form>
-
-      <form data-pane="ingest" class="pane" id="f-ingest">
-        <div class="row">
-          <input name="title" placeholder="Title" required>
-          <input name="date" type="date" title="Defaults to the clock">
-        </div>
-        <div class="row">
-          <input name="topics" placeholder="topics, comma separated">
-          <input name="people" placeholder="people">
-        </div>
-        <div class="row">
-          <label>media <select name="media"><option>chat</option><option>document</option><option>email</option><option>meeting</option></select></label>
-          <label>fidelity <select name="fidelity"><option>verbatim</option><option>summary</option><option>model</option></select></label>
-          <label>replaces <select name="replaces" id="replaces"></select></label>
-        </div>
-        <textarea name="content" rows="7" placeholder="Speaker: text, one turn per line" required></textarea>
-        <div class="row">
-          <button type="button" id="example">Example text</button>
-          <button class="primary">Ingest</button>
-        </div>
-      </form>
+      <div class="pane" data-pane="import">
+        <h2>Import conversations</h2>
+        <p>Select a Claude <code>conversations.json</code> export. Only visible human and assistant text becomes evidence. Existing chat IDs are skipped.</p>
+        <button type="button" id="clean-import" hidden>Start with an empty archive</button>
+        <form id="f-import">
+          <input type="file" accept=".json,application/json" name="file" aria-label="Conversation export" required>
+          <p id="destination" class="hint"></p>
+          <button class="primary">Import chats</button>
+        </form>
+        <div id="report" aria-live="polite"></div>
+        <details>
+          <summary>Add a single source manually</summary>
+          <form id="f-ingest">
+            <div class="row"><input name="title" placeholder="Title" required><input name="date" aria-label="Source date" type="date"></div>
+            <div class="row"><input name="topics" placeholder="Topics, comma separated"><input name="people" placeholder="People"></div>
+            <div class="row">
+              <label>Media <select name="media"><option>chat</option><option>document</option><option>email</option><option>meeting</option></select></label>
+              <label>Fidelity <select name="fidelity"><option>verbatim</option><option>summary</option><option>model</option></select></label>
+            </div>
+            <input name="replaces" placeholder="Prior source ID, if this is a revision">
+            <textarea name="content" rows="6" placeholder="Speaker: text, one turn per line" required></textarea>
+            <button class="primary">Save source</button>
+          </form>
+        </details>
+      </div>
 
       <form data-pane="state" class="pane" id="f-state">
+        <h2>Add an L2 fact</h2>
+        <p class="hint">Cite a passage from search or the evidence browser. A newer value for the same topic, item and attribute supersedes the previous one.</p>
         <div class="row">
-          <input name="topic" placeholder="topic" required>
-          <input name="item" placeholder="item" required>
-          <input name="fact" placeholder="fact" required>
+          <input name="topic" placeholder="Topic" required><input name="item" placeholder="Item" required>
+          <input name="fact" placeholder="Attribute" required>
         </div>
-        <input name="content" placeholder="Statement, e.g. Launch moved to March 19" required>
-        <div class="row"><label>date <input name="date" type="date"></label></div>
-        <label class="block">evidence (refs, one per line — use “cite” on a passage)<textarea name="evidence" rows="3"></textarea></label>
-        <div class="row"><button class="primary">Write fact</button></div>
-        <p class="hint">Same topic/item/fact with a newer date supersedes. Same date with a different value conflicts.</p>
+        <textarea name="content" rows="3" placeholder="Statement supported by the cited evidence" required></textarea>
+        <label>Date <input name="date" type="date"></label>
+        <label>Evidence IDs<textarea name="evidence" rows="3" placeholder="One ID per line" required></textarea></label>
+        <button class="primary">Save fact</button>
       </form>
-
       <form data-pane="focus" class="pane" id="f-focus">
-        <textarea name="content" rows="4" placeholder="Shared focus for the next session" required></textarea>
-        <label class="block">evidence (refs, one per line)<textarea name="evidence" rows="2"></textarea></label>
-        <div class="row"><button class="primary">Replace L1</button></div>
+        <h2>Edit L1 focus</h2>
+        <p class="hint">The directory updates automatically. Save only what the next session should focus on.</p>
+        <textarea name="content" rows="5" placeholder="Shared focus for the next session"></textarea>
+        <label>Linked record IDs<textarea name="evidence" rows="2" placeholder="Optional, one ID per line"></textarea></label>
+        <button class="primary">Save focus</button>
+      </form>
+      <form data-pane="read" class="pane" id="f-read">
+        <h2>Read by reference</h2>
+        <input name="ref" placeholder="L1, L2, topic:Launch, ev:…, links:ev:…" value="L2" required>
+        <div class="row">
+          <label>As of <input name="as_of" type="date"></label>
+          <label><input type="checkbox" name="history"> History</label>
+          <button class="primary">Read</button>
+        </div>
+        <div id="quick-read"></div>
       </form>
     </section>
 
-    <!-- 2. The selected operation: calls, scores, changes and raw result -->
-    <section class="panel op">
-      <div id="op-head" class="op-head muted">Run an action to see what it calls.</div>
-      <nav class="tabs" data-group="op">
-        <button data-tab="calls" class="on">Calls</button>
-        <button data-tab="ranking">Ranking</button>
-        <button data-tab="changes">Changes</button>
-        <button data-tab="result">Result</button>
-      </nav>
-      <div data-pane="calls" class="pane on scroll" id="calls"></div>
-      <div data-pane="ranking" class="pane scroll" id="ranking"></div>
-      <div data-pane="changes" class="pane scroll" id="changes"></div>
-      <div data-pane="result" class="pane scroll"><pre id="result"></pre></div>
-    </section>
-
-    <!-- 3. The archive itself, highlighted by the selected operation -->
     <section class="panel store">
-      <nav class="tabs" data-group="store">
-        <button data-tab="l1" class="on">L1 focus</button>
-        <button data-tab="l2">L2 links &amp; facts</button>
-        <button data-tab="l3">L3/L4 evidence</button>
-        <button data-tab="uses">Uses</button>
+      <nav data-group="store" aria-label="Archive">
+        <button data-tab="layers" class="on">Memory layers</button>
+        <button data-tab="sources">Evidence</button>
         <button data-tab="graph">Graph</button>
+        <button data-tab="uses">Uses</button>
+        <button data-tab="inspect">Inspect</button>
       </nav>
-      <div class="legend"><span class="hit">returned</span><span class="new">added / changed</span><span class="touched">touched by calls</span></div>
-      <div data-pane="l1" class="pane on scroll" id="s-l1"></div>
-      <div data-pane="l2" class="pane scroll" id="s-l2"></div>
-      <div data-pane="l3" class="pane scroll" id="s-l3"></div>
-      <div data-pane="uses" class="pane scroll" id="s-uses"></div>
-      <div data-pane="graph" class="pane scroll" id="s-graph"></div>
+      <div data-pane="layers" class="pane on" id="layers">
+        <section class="layer l3"><div class="layer-title"><b>L3</b><h2>Evidence</h2><button data-open="sources">Browse →</button></div><div id="s-l3"></div></section>
+        <section class="layer l2"><div class="layer-title"><b>L2</b><h2>Associations &amp; facts</h2><button data-ref="L2">Read L2</button></div><div id="s-l2"></div></section>
+        <section class="layer l1"><div class="layer-title"><b>L1</b><h2>Current context</h2><button data-ref="L1">Read L1</button></div><div id="s-l1"></div></section>
+      </div>
+      <div data-pane="sources" class="pane" id="sources"></div>
+      <div data-pane="graph" class="pane" id="s-graph"></div>
+      <div data-pane="uses" class="pane" id="s-uses"></div>
+      <div data-pane="inspect" class="pane">
+        <div id="op-head" class="hint">Select an operation in the history below.</div>
+        <nav data-group="op" aria-label="Diagnostics">
+          <button data-tab="changes" class="on">Changes</button>
+          <button data-tab="ranking">Ranking</button>
+          <button data-tab="calls">Calls</button>
+          <button data-tab="result">JSON</button>
+        </nav>
+        <div data-pane="changes" class="pane on" id="changes"></div>
+        <div data-pane="ranking" class="pane" id="ranking"></div>
+        <div data-pane="calls" class="pane" id="calls"></div>
+        <div data-pane="result" class="pane"><pre id="result"></pre></div>
+      </div>
     </section>
   </main>
-
-  <footer id="log" class="log" aria-label="Operation history"></footer>
-  <div id="toast" class="toast" hidden></div>
+  <footer id="log" aria-label="Operation history"></footer>
+  <dialog id="reader"><button id="close" aria-label="Close">×</button><div id="page"></div></dialog>
+  <div id="toast" role="status" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>
