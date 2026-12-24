@@ -13,7 +13,7 @@ flowchart TD
     L["Lighthouse · ingest_transcript"] --> I
     I --> R["records.py · passages"]
     R --> S["SQLiteStore · stores.py"]
-    S -->|L3 passages and helpful uses| G["associations.py · weighted links"]
+    S -->|L3 passages, retrievals and helpful uses| G["associations.py · weighted links"]
     G -->|L2 clusters| M
     S -.->|pending L3| C["consolidation.py · optional LLM"]
     C -.->|dated facts| M
@@ -26,7 +26,7 @@ flowchart TD
 ## Follow one conversation
 
 1. **Import** — A trusted host calls `store.ingest`. The full transcript becomes an immutable L4 source. `passages` creates L3 evidence with exact offsets and neighbor IDs. An edit creates another source linked by `replaces`.
-2. **Build L2** — Mark passages that helped together on completed requests. Repeated co-use builds groups in `read("L2")`. For an additional dated statement, cite a passage in `Memory.write("state", ...)` or run optional extraction. A newer date supersedes an older value of the same fact. Same-day alternatives can conflict.
+2. **Build L2** — Supply conversation and turn IDs on Python searches or mark passages that helped together on completed requests. Repeated co-use builds groups in `read("L2")`. For an additional dated statement, cite a passage in `Memory.write("state", ...)` or run optional extraction. A newer date supersedes an older value of the same fact. Same-day alternatives can conflict.
 3. **Resume** — `Memory.write("L1", ...)` replaces the shared focus. `Memory.read()` assembles the focus and topic directory within a budget. Follow a topic to its facts and open evidence IDs to inspect the original words. These levels are record types and views in one archive.
 4. **Search** — A visible exact ID can return immediately. Otherwise `candidates` filters by scope, date, kind and version, merging up to 100 FTS5 hits with up to 40 optional vector hits. `Memory.search` scores excerpts by term coverage, lexical rank, similarity, phrase match, kind and quotation eligibility. Ties favor newer dates, then ascending IDs.
 5. **Learn** — A client explicitly writes a `use` event with looked-up and helpful references. Repeated helpful pairings feed `links:` views. An unrestricted search can append one explained suggestion after direct results.
@@ -63,7 +63,7 @@ Runs cli.main for python -m.
 
 ### [associations.py](../src/adenosine/associations.py)
 
-Derives public L2 groups from L3 evidence and helpful use records. Run [the example](../examples/associations.py) to watch promotion and decay.
+Derives public L2 groups from L3 evidence, conversation turns and helpful use records. Run [the example](../examples/associations.py) to watch promotion and decay.
 
 | Definition | What it does |
 |---|---|

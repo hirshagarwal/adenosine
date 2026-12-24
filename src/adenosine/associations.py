@@ -1,5 +1,5 @@
-"""Derive L2 clusters from repeated, explicitly helpful L3 passage pairs."""
-from collections import defaultdict
+"""Derive L2 groups from explicit feedback and independent cross-turn observations."""
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
@@ -32,6 +32,7 @@ class Cluster:
     uses: tuple[str, ...]
     strength: float
     last_activated: str
+    retrievals: tuple[str, ...] = ()
 
     @property
     def members(self):
@@ -53,11 +54,16 @@ class Cluster:
         return " / ".join(labels[:2])[:80] or "Related passages"
 
     def summary(self):
+        turns = f"{len(self.retrievals)} retrieval turns · " if self.retrievals else ""
         return (f"[{self.ref}] {self.title} · {len(self.passages)} passages · "
-                f"{len(self.uses)} uses · strength {self.strength:.2f}")
+                f"{len(self.uses)} uses · {turns}strength {self.strength:.2f}")
 
     def record(self):
-        lines = [self.summary(), "Recent supporting requests: " + " ".join(self.uses[:3])]
+        lines = [self.summary()]
+        if self.uses:
+            lines.append("Recent supporting requests: " + " ".join(self.uses[:3]))
+        if self.retrievals:
+            lines.append("Cross-turn evidence: " + " ".join(self.retrievals[:4]))
         for p in self.passages:
             lines.append(f"[{p.ref}] {p.title} · {p.date or ''} · {' '.join(p.content.split())}")
         return Record(self.ref, "\n".join(lines), "cluster", title=self.title, topics=self.topics,
@@ -73,6 +79,9 @@ class Associations:
         self.events = dict(store.uses(until=now))
         self.weights = {key: policy.weight(event["date"], now)
                         for key, event in self.events.items()}
+        self.turns = dict(store.retrievals(until=now, include_prompt=False))
+        self.turn_weights = {key: policy.weight(event["timestamp"][:10], now)
+                             for key, event in self.turns.items()}
 
     def pairs(self, target=None, *, include_weak=False):
         """Yield direct co-use support and proofs, optionally including links still forming."""
@@ -89,10 +98,44 @@ class Associations:
             if include_weak or strength >= self.policy.min_support:
                 yield pair, strength, uses
 
+    def retrieval_pairs(self, target=None):
+        """One vote per pair of turns, dated to the later turn."""
+        windows = defaultdict(lambda: deque(maxlen=3))
+        proofs = defaultdict(list)
+        for key, event in self.turns.items():
+            recent = windows[event["conversation_id"]]
+            for previous, earlier in recent:
+                # Forgotten events leave gaps, never new links.
+                if event["position"] - earlier["position"] > 3:
+                    continue
+                pairs = {tuple(sorted((a, b))) for a in earlier["direct"] for b in event["direct"]
+                         if a != b and (target is None or target in (a, b))}
+                for pair in pairs:
+                    proofs[pair].append((previous, key))
+            recent.append((key, event))
+        for pair, observations in proofs.items():
+            support = fsum(self.turn_weights[key] for _, key in observations)
+            if support >= .5:
+                refs = dict.fromkeys(k for observation in reversed(observations)
+                                     for k in reversed(observation))
+                yield pair, support, list(refs)
+
+    def _edges(self, target=None):
+        # Apply thresholds independently. Prefer confirmed feedback for shared links.
+        confirmed = set()
+        for pair, strength, uses in self.pairs(target):
+            confirmed.add(pair)
+            yield pair, strength, uses
+        for pair, support, turns in self.retrieval_pairs(target):
+            if pair not in confirmed:
+                yield pair, .5 * support, turns
+
     def related(self, ref):
         """Direct neighbors can be any stable public record, including authored states."""
         neighbors = []
-        for (a, b), strength, uses in self.pairs(ref):
+        if not self.store.is_current(ref, self.now):
+            return []
+        for (a, b), strength, uses in self._edges(ref):
             other = b if ref == a else a
             if self.store.is_current(other, self.now):
                 neighbors.append((-strength, other, uses[:3]))
@@ -102,7 +145,7 @@ class Associations:
         # Filter before traversal so a replaced or private passage cannot bridge groups.
         eligible = {}
         graph = defaultdict(dict)
-        for (a, b), _, uses in self.pairs():
+        for (a, b), _, uses in self._edges():
             for ref in (a, b):
                 if ref not in eligible:
                     r = self.store.get(ref)
@@ -112,6 +155,7 @@ class Associations:
                 graph[a][b] = graph[b][a] = uses
 
         groups = []
+        turn_order = {key: index for index, key in enumerate(self.turns)}
         visited = set()
         for root in graph:
             if root in visited:
@@ -129,8 +173,14 @@ class Associations:
                         pending.append(neighbor)
             # Count a request once even when it supports several edges.
             uses = tuple(key for key in self.events if key in proofs)
+            turns = tuple(sorted((key for key in proofs if key in turn_order),
+                                 key=turn_order.get, reverse=True))
+            # Two turns give half the weight of one helpful request.
+            strength = fsum(self.weights[u] for u in uses) + .25 * fsum(self.turn_weights[t] for t in turns)
+            dates = [self.events[u]["date"] for u in uses]
+            dates.extend(self.turns[t]["timestamp"][:10] for t in turns)
             groups.append(Cluster(tuple(eligible[k] for k in sorted(members)), uses,
-                                  fsum(self.weights[u] for u in uses), self.events[uses[0]]["date"]))
+                                  strength, max(dates), turns))
         groups.sort(key=lambda c: c.ref)
         groups.sort(key=lambda c: (c.strength, c.last_activated), reverse=True)
         return groups

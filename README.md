@@ -21,9 +21,9 @@ The host supplies L1 as default context. Each fetch searches both L2 and L3. For
 
 ## What works today
 
-Python, the CLI and the Model Context Protocol (MCP) server expose `read`, `write` and `search`. L1 combines editable focus text with an automatically generated directory. L2 groups form from [explicit helpful feedback](docs/architecture.md#learned-l2-groups) and weaken over time. Search can add one related suggestion. A host can also run [fact extraction](examples/consolidate.py) on individual passages.
+Python, the CLI and the Model Context Protocol (MCP) server expose `read`, `write` and `search`. L1 combines editable focus text with an automatically generated directory. Python hosts can [learn L2 links across turns](docs/architecture.md#learned-l2-groups) by supplying conversation and turn IDs. Explicit helpful feedback also builds links. Both signals fade over time. Search can add one related suggestion. A host can also run [fact extraction](examples/consolidate.py) on individual passages.
 
-Automatic co-retrieval learning, unified ranking across layers and periodic revision of group summaries and L1 are planned.
+Automatic expansion of search results through these links, unified ranking and periodic revision of group summaries and L1 are planned.
 
 ## Quickstart
 

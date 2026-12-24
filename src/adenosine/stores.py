@@ -12,6 +12,11 @@ from .records import Record, day, identifier, label, passages, strings
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory(ref TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage(ref TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS retrievals(
+    seq INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL, position INTEGER NOT NULL, timestamp TEXT NOT NULL,
+    prompt TEXT NOT NULL, direct TEXT NOT NULL,
+    UNIQUE(conversation_id, turn_id), UNIQUE(conversation_id, position));
 CREATE TABLE IF NOT EXISTS consolidated(ref TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS by_day ON usage(day DESC);
 CREATE TABLE IF NOT EXISTS catalog(
@@ -190,6 +195,32 @@ class SQLiteStore:
         for key, data in self.db.execute(sql, args):
             yield key, json.loads(data)
 
+    def _remember_retrieval(self, conversation_id, turn_id, timestamp, prompt, direct):
+        # Allocate positions in the same statement as the idempotent insert.
+        with self.db:
+            self.db.execute("""
+                INSERT INTO retrievals(ref, conversation_id, turn_id, position, timestamp, prompt, direct)
+                SELECT ?, ?, ?, coalesce(max(position), 0)+1, ?, ?, ?
+                FROM retrievals WHERE conversation_id=?
+                ON CONFLICT(conversation_id, turn_id) DO NOTHING""",
+                (identifier("retrieval"), conversation_id, turn_id, timestamp, prompt,
+                 json.dumps(direct), conversation_id))
+            return self.db.execute(
+                "SELECT ref FROM retrievals WHERE conversation_id=? AND turn_id=?",
+                (conversation_id, turn_id)).fetchone()[0]
+
+    def retrievals(self, *, until="9999-12-31", include_prompt=True):
+        """Replay public turns in capture order. Prompts stay out of the association graph."""
+        sql = """SELECT ref, conversation_id, turn_id, position, timestamp, direct,
+                 CASE WHEN ? THEN prompt END FROM retrievals WHERE substr(timestamp,1,10)<=? ORDER BY seq"""
+        for key, conversation, turn, position, timestamp, direct, prompt in self.db.execute(
+                sql, (include_prompt, until)):
+            event = dict(conversation_id=conversation, turn_id=turn, position=position,
+                         timestamp=timestamp, direct=json.loads(direct))
+            if include_prompt:
+                event["prompt"] = prompt
+            yield key, event
+
     def is_current(self, ref, until="9999-12-31"):
         return bool(self.db.execute("""
             SELECT 1 FROM catalog c WHERE c.ref=? AND c.day<=?
@@ -306,13 +337,16 @@ class SQLiteStore:
         # Only remove related rows. Unlinked free text needs separate review.
         related = [key for key, raw in self.db.execute("SELECT ref,data FROM usage")
                    if affected.intersection(json.loads(raw)["looked_up"])]
-        plan = {"records": sorted(affected), "usage": sorted(related)}
+        turns = [key for key, event in self.retrievals(include_prompt=False)
+                 if affected.intersection(event["direct"])]
+        plan = {"records": sorted(affected), "usage": sorted(related), "retrievals": sorted(turns)}
         if not confirm:
             return plan
         with self.db:
             self.db.executemany("DELETE FROM consolidated WHERE ref=?", [(r,) for r in affected])
             self.db.executemany("DELETE FROM memory WHERE ref=?", [(r,) for r in affected])
             self.db.executemany("DELETE FROM usage WHERE ref=?", [(key,) for key in related])
+            self.db.executemany("DELETE FROM retrievals WHERE ref=?", [(key,) for key in turns])
             self._reindex(False)
             self.db.execute("INSERT INTO words(words) VALUES('optimize')")
         self.db.execute("VACUUM")

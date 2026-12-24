@@ -1,5 +1,6 @@
 """The only agent operations are read, write and search."""
 from dataclasses import replace
+from datetime import datetime, timezone
 from itertools import zip_longest
 import json
 import re
@@ -201,6 +202,21 @@ class Memory:
             record = self._flags(record, until)
         return page(record, offset)
 
+    def record_retrieval(self, conversation_id, turn_id, prompt, direct):
+        """Host-only capture of one turn's direct public L3 hits, before expansion."""
+        if self._topic:
+            raise PermissionError("Private requests cannot be recorded")
+        conversation_id, turn_id = label(conversation_id, 256), label(turn_id, 256)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Expected the original prompt")
+        direct = strings(direct, 20)
+        when = day(self._clock())
+        for ref in direct:
+            if self._get(ref).kind != "passage" or not self._store.is_current(ref, when):
+                raise ValueError("Expected current public passages")
+        timestamp = when + "T" + datetime.now(timezone.utc).timetz().isoformat(timespec="microseconds")
+        return self._store._remember_retrieval(conversation_id, turn_id, timestamp, prompt, direct)
+
     def _record_use(self, content, looked_up, helpful):
         if self._topic:
             raise PermissionError("Private requests cannot be recorded")
@@ -259,7 +275,7 @@ class Memory:
                             fidelity="model", topics=(label(topic),), item=label(item),
                             fact=label(fact), evidence=evidence)
         else:
-            if ref != self._approved or ref.startswith(("state:", "topic:", "links:", "use:", "ev:", "src:")):
+            if ref != self._approved or ref.startswith(("state:", "topic:", "links:", "use:", "retrieval:", "ev:", "src:")):
                 raise PermissionError("Request explicit approval for this note")
             old = self._store.get(ref)
             if old and (old.kind != "note" or old.private_topic != self._topic):
@@ -328,8 +344,16 @@ class Memory:
         }
 
     def search(self, query, limit=5, *, as_of=None, history=False, kind=None,
-               semantic=True, suggest=True):
+               semantic=True, suggest=True, conversation_id=None, turn_id=None, prompt=None):
         """Return at most limit direct hits, then at most one explained suggestion."""
+        def capture(hits):
+            if (conversation_id is not None and turn_id is not None and not self._topic
+                    and not history and not as_of):
+                direct = [hit.record.ref for hit in hits if hit.record.kind == "passage"
+                          and self._store.is_current(hit.record.ref, self._clock())]
+                self.record_retrieval(conversation_id, turn_id, original, direct)
+
+        original = query if prompt is None else prompt
         if type(limit) is not int or not 1 <= limit <= 20:
             raise ValueError("Expected a limit from 1 to 20")
         if kind not in (None, "cluster", "state", "note", "passage", "source", "summary"):
@@ -348,7 +372,9 @@ class Memory:
         exact = self._store.get(query)
         if (exact and exact.kind != "context" and exact.private_topic in (None, self._topic)
                 and (not kind or kind == exact.kind) and (exact.date or "") <= until):
-            return [_excerpt(self._flags(exact, until), terms)]
+            result = [_excerpt(self._flags(exact, until), terms)]
+            capture(result)
+            return result
         scores = self._store.candidates(query, terms, self._topic, until, history, kind, semantic)
         ranking = []
         for ref, (lexical, similarity) in scores.items():
@@ -360,6 +386,7 @@ class Memory:
         ranking.sort(key=lambda hit: hit[:2], reverse=True)
         result = [replace(hit, record=self._flags(hit.record, until))
                   for _, _, _, hit in ranking[:limit]]
+        capture(result)
         if suggest and not (self._topic or history or as_of or kind):
             extra = self._suggest(query, {p.record.ref for p in result})
             if extra:

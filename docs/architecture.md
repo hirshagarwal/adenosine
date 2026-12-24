@@ -5,13 +5,13 @@ Adenosine keeps a small working context in front of a persistent local archive. 
 | Level | Contents | How it changes |
 | --- | --- | --- |
 | L1 · Current context | Editable focus and a short directory | The agent updates the focus. The store builds the directory on each read. |
-| L2 · Associations and topic state | Learned groups of passages and dated statements with evidence IDs | Helpful co-use builds groups. New statements supersede older values of the same fact. |
+| L2 · Associations and topic state | Learned groups of passages and dated statements with evidence IDs | Cross-turn retrievals and explicit feedback build groups. New statements supersede older values of the same fact. |
 | L3 · Evidence | Exact passages, offsets, speakers, and neighbors | The importer splits a source once, preserving its wording. |
 | L4 · Sources | Original text and provenance | An edit creates a new immutable version. |
 
 ## Storage
 
-The authoritative SQLite tables are `memory` for JSON records and `usage` for explicitly submitted requests. They can be read without a particular agent, model or SDK. The catalog, reverse references, FTS5 postings and vector rows are disposable. Store operations use transactions. The in-memory variant uses the identical SQLite schema. Missing source fidelity is treated as unknown.
+The authoritative SQLite tables are `memory` for JSON records, `usage` for explicitly submitted requests and `retrievals` for conversation turns. They can be read without a particular agent, model or SDK. The catalog, reverse references, FTS5 postings and vector rows are disposable. Store operations use transactions. The in-memory variant uses the identical SQLite schema. Missing source fidelity is treated as unknown.
 
 ## Sources and evidence
 
@@ -21,14 +21,38 @@ Original records and passages cannot be overwritten by an agent. A model-written
 
 ## Learned L2 groups
 
-The [association module](../src/adenosine/associations.py) builds L2 at read time from public L3 passages and the latest 1,000 public feedback records through the requested day. No background job, embedding model or LLM is needed. Import, search and opening a result alone give no credit.
+The [association module](../src/adenosine/associations.py) builds L2 at read time from two independent signals. Both use current public L3 passages and decay over time. No background job, embedding model or LLM is needed.
+
+### Conversation turns
+
+A Python host can opt in by supplying both IDs. Use a stable conversation ID across turns and a unique turn ID within that conversation. Use opaque IDs and only enable capture for prompts appropriate to retain in the public archive.
+
+```python
+memory.search("Anima", kind="passage", conversation_id="career-1", turn_id="1",
+              prompt="Where did I leave things with Anima?")
+memory.search("salary floor", kind="passage", conversation_id="career-1", turn_id="2")
+for group in memory.clusters():
+    print(group.members, group.retrievals)
+```
+
+Private, historical, dated and cluster searches skip capture. Use `store.retrievals()` to replay in capture order. The log stores the prompt (defaulting to the query), time, IDs and direct passage references. The first capture wins on retry. For multiple searches per turn, run ordinary searches and call `memory.record_retrieval(conversation_id, turn_id, prompt, direct)` once with up to 20 combined direct passage IDs. Keep suggestions out of that list.
+
+Each turn links its direct hits to distinct hits from the previous three recorded turns in that conversation. Empty turns count. Results from one turn alone cannot create a link. One fresh observation qualifies at the default threshold of 0.5, falling below it after 90 days. A topic switch can create spurious links. Inspect them with `memory.read("links:" + passage_id)` before treating them as relevant. Search does not automatically expand these groups.
+
+### Explicit feedback
+
+The latest 1,000 public feedback records through the requested day supply a separate signal.
 
 1. A completed request gives each pair of distinct helpful passage IDs one unit of support. That contribution halves every 90 days.
 2. A pair becomes a link when its contributions sum to at least 1.25. Two fresh requests suffice. Replaced passages and private passages cannot connect groups.
-3. Each connected component of those links forms one cluster. If A links to B and B links to C, all three belong together. Only the direct neighbors appear in `links:B`. Co-use indicates relevance. The passages can still contradict each other.
-4. Cluster strength sums the decayed contributions of distinct supporting requests. A request that supports three edges counts once. Stronger groups rank first, then more recently activated groups. L1 alternates groups and topic lines within its existing budget.
 
-For example, two uses on the same day give a pair strength 2. After 90 days without reinforcement, support is 1 and the group disappears. The original passages remain. Losing a link can also split a larger group. `cluster:` IDs depend on membership, so they survive reinforcement and index rebuilds but can change after a merge or split. Cite the `ev:` IDs for durable evidence.
+### Group formation
+
+Each connected component of links from either signal forms one cluster. If A links to B and B links to C, all three belong together. Only the direct neighbors appear in `links:B`. Co-use indicates relevance. The passages can still contradict each other.
+
+Cluster strength sums the decayed contributions of distinct supporting requests. Each distinct supporting retrieval turn contributes a quarter of a request, subject to decay. Explicit links take precedence when both signals qualify. A request that supports three edges counts once. Stronger groups rank first, then more recently activated groups. L1 alternates groups and topic lines within its existing budget.
+
+For example, two explicit uses on the same day give a pair strength 2. After 90 days without reinforcement, support is 1 and the group disappears. The original passages remain. Losing a link can also split a larger group. `cluster:` IDs depend on membership, so they survive reinforcement and index rebuilds but can change after a merge or split. Cite the `ev:` IDs for durable evidence.
 
 Use `memory.read("L2")` for the directory, `memory.clusters()` for membership, strength, last activation and supporting use IDs, and `memory.read(group.ref)` for passages. Pass `as_of="YYYY-MM-DD"` for a dated snapshot. The host can tune the defaults via `Memory(store, association_policy=AssociationPolicy(min_support=1.5, half_life_days=60))`. This policy also controls pairwise links and the half-life for feedback hints and suggestions.
 
