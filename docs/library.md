@@ -210,6 +210,22 @@ for part in memory.expand(hit.record.ref, before=2, after=2):
         print(part.record.content, end="")
 ```
 
+## Import a Claude export into Lighthouse
+
+After Lighthouse backfill, use the same Python environment and Lighthouse settings
+as the backfill. Run this as the Lighthouse service user with read access to the export.
+
+```sh
+python -m adenosine import-conversations --lighthouse /path/to/conversations.json
+```
+
+The command uses the existing index in `library.sqlite3` under
+`LIGHTHOUSE_TRANSCRIPTS_DIR` or `$LIGHTHOUSE_BASE_DIR/transcripts`. If neither is set,
+the default directory is `/home/ubuntu/lighthouse/transcripts`. To select a specific
+library, add `--db /path/to/library.sqlite3` before `import-conversations`.
+The export becomes searchable as ingested transcripts in the shared index. Rerun the
+same command to resume an interrupted import.
+
 ## Import a Claude export for testing
 
 From the repository root in PowerShell, use a separate local archive. The first line makes the source checkout available without installation.

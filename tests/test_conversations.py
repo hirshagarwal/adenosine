@@ -1,8 +1,14 @@
+from contextlib import closing, redirect_stdout
 import io
 import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from adenosine import InMemoryStore, Memory
+from adenosine import InMemoryStore, LighthouseStore, Memory
+from adenosine.cli import main
 from adenosine.conversations import conversations, import_conversations
 
 
@@ -99,6 +105,43 @@ class ConversationTests(unittest.TestCase):
         for bad in ["{}", "[{},]", "[{} {}]", "[{", "[] []"]:
             with self.assertRaises(ValueError):
                 list(conversations(io.StringIO(bad)))
+
+
+class LighthouseImportCliTests(unittest.TestCase):
+    def test_import_into_backfilled_index_and_resume(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            export = folder / "conversations.json"
+            export.write_text(json.dumps([chat()]), encoding="utf-8")
+            db = folder / "library.sqlite3"
+            args = ["--lexical", "import-conversations", "--lighthouse", str(export)]
+
+            with patch.dict("os.environ", LIGHTHOUSE_TRANSCRIPTS_DIR=str(folder)):
+                with self.assertRaisesRegex(SystemExit, "No Lighthouse library"):
+                    main(args)
+                self.assertFalse(db.exists())
+
+                with closing(sqlite3.connect(db)) as conn:
+                    conn.execute("CREATE TABLE transcripts(id TEXT PRIMARY KEY)")
+                    conn.execute("INSERT INTO transcripts VALUES ('host-original')")
+                    conn.commit()
+                    with self.assertRaisesRegex(SystemExit, "Run Lighthouse backfill first"):
+                        main(args)
+                    LighthouseStore(conn).initialize_schema()
+                    conn.commit()
+
+                for count in ("imported", "unchanged"):
+                    with redirect_stdout(io.StringIO()) as output:
+                        main(args)
+                    self.assertEqual(json.loads(output.getvalue())[count], 1)
+
+                with closing(sqlite3.connect(db)) as conn:
+                    store = LighthouseStore(conn)
+                    hit, = Memory(store).search("Hello", kind="passage")
+                    self.assertEqual(hit.record.origin, "claude:abc")
+                    self.assertEqual(hit.record.provenance, "ingested_transcript")
+                    self.assertEqual(conn.execute("SELECT id FROM transcripts").fetchall(), [("host-original",)])
+                    self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_schema WHERE name='memory'").fetchone())
 
 
 class ExchangeTests(unittest.TestCase):

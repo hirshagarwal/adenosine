@@ -1,10 +1,13 @@
 """Local CLI and stdio MCP adapter. No network listener or remote archive access."""
 import argparse
+from contextlib import closing, contextmanager
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 
-from . import InMemoryStore, Memory, MiniLM, SQLiteStore
+from . import InMemoryStore, LighthouseStore, Memory, MiniLM, SQLiteStore
 
 
 def _revision_info(record):
@@ -107,7 +110,7 @@ def make_server(agent):
 
 def parser(base_dir):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--db", type=Path, default=base_dir / "local/archives/memory.db")
+    p.add_argument("--db", type=Path, help="Override the database path")
     p.add_argument("--model-dir", type=Path, default=base_dir / "local/models")
     p.add_argument("--l1-token-budget", type=int, default=500)
     p.add_argument("--l1-character-budget", type=int, default=4000)
@@ -121,6 +124,8 @@ def parser(base_dir):
     sub.add_parser("audit", help="Integrity checks and counts, without record contents")
     chats = sub.add_parser("import-conversations", help="Import visible Claude chat turns into L4")
     chats.add_argument("path", type=Path)
+    chats.add_argument("--lighthouse", action="store_true",
+                       help="Import into the existing Lighthouse index, using Lighthouse's configured library")
     rebuild = sub.add_parser("rebuild", help="Recreate disposable indexes")
     rebuild.add_argument("--vectors-only", action="store_true")
     backup = sub.add_parser("backup", help="Create a new verified SQLite copy")
@@ -263,11 +268,33 @@ def run(args, store):
 
 
 def main(argv=None, *, base_dir=None):
-    args = parser(base_dir or Path.cwd()).parse_args(argv)
+    base_dir = base_dir or Path.cwd()
+    args = parser(base_dir).parse_args(argv)
+    if args.db is None:
+        args.db = _lighthouse_db() if getattr(args, "lighthouse", False) else base_dir / "local/archives/memory.db"
     try:
         _execute(args)
-    except (ValueError, KeyError, OSError, TypeError, ImportError) as error:
+    except (ValueError, KeyError, OSError, TypeError, ImportError, sqlite3.Error) as error:
         sys.exit(str(error))
+
+
+def _lighthouse_db():
+    base = Path(os.environ.get("LIGHTHOUSE_BASE_DIR", "/home/ubuntu/lighthouse"))
+    transcripts = Path(os.environ.get("LIGHTHOUSE_TRANSCRIPTS_DIR", str(base / "transcripts")))
+    return transcripts / "library.sqlite3"
+
+
+@contextmanager
+def _open_lighthouse_index(path, encoder):
+    path = path.resolve()
+    if not path.is_file():
+        raise ValueError(f"No Lighthouse library at {path}. Check LIGHTHOUSE_TRANSCRIPTS_DIR or --db.")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                                 isolation_level=None, timeout=15)) as db:
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not {"transcripts", "adenosine_memory", "adenosine_catalog"} <= tables:
+            raise ValueError(f"No backfilled Lighthouse index at {path}. Run Lighthouse backfill first.")
+        yield LighthouseStore(db, encoder)
 
 
 def _execute(args):
@@ -280,13 +307,15 @@ def _execute(args):
         except ImportError:
             print("Embedding dependencies unavailable. Using keyword search.", file=sys.stderr)
     if args.cmd == "demo":
-        store = InMemoryStore(encoder)
+        archive = InMemoryStore(encoder)
+    elif getattr(args, "lighthouse", False):
+        archive = _open_lighthouse_index(args.db, encoder)
     else:
         if args.cmd in ("audit", "backup", "rebuild") and not args.db.is_file():
             raise ValueError("Expected an existing archive")
         args.db.parent.mkdir(parents=True, exist_ok=True)
-        store = SQLiteStore(args.db, encoder)
-    with store:
+        archive = SQLiteStore(args.db, encoder)
+    with archive as store:
         result = run(args, store)
         if result is not None:
             print(json.dumps(result, indent=2))
