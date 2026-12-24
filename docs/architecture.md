@@ -19,6 +19,14 @@ A trusted importer registers a UTF-8 snapshot. Capture metadata includes the aut
 
 Original records and passages cannot be overwritten by an agent. A model-written export is useful context even though it cannot confirm a quote. Historical questions can open exact IDs or use dates. Importing a summary never recreates missing original text.
 
+## Consolidation
+
+After import, the host can call `consolidate(store, complete)`. The supplied function receives the [instructions](../src/adenosine/consolidation.py) and one passage with its speaker and date. Only public passages are selected by default. Passing `private_topic` selects that exact scope alone. Use a model authorized for that scope.
+
+The model returns up to eight objects with `topic`, `item`, `fact` and `content`. The host validates the fields, attaches the passage ID, date and scope, then calls `Memory.write("state", ...)`. The model decides what the text means. Verify consequential claims against the original. The host skips identical evidence-backed values for the same key and day. Different wording can still produce a conflict. Later dates use normal state supersession.
+
+The `consolidated` table stores completed passage IDs, including those that returned `[]`. Each passage and its writes commit together. A failure stops the batch and leaves that passage pending for retry. Progress survives reopening and reindexing. New source versions get new passage IDs. Forgetting a source also clears its passage markers.
+
 ## Current state and bounded context
 
 The state key combines privacy scope, topic, item and fact, with case folded for identity. A newer event date hides older values for that key. Same-date alternatives carry a conflict flag. Use distinct item identifiers for different people who share a name. Topics with more than 12 current lines group by item. Every view is assembled from the dated records at read time.

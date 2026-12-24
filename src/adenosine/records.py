@@ -32,6 +32,10 @@ def strings(values, maximum=16):
     return tuple(dict.fromkeys(label(v) for v in values))
 
 
+def state_identity(private_topic, topic, item, fact):
+    return json.dumps([private_topic, topic.casefold(), item.casefold(), fact.casefold()])
+
+
 @dataclass(frozen=True)
 class Record:
     ref: str
@@ -79,8 +83,7 @@ class Record:
     @property
     def identity(self):
         if self.kind == "state":
-            return json.dumps([self.private_topic, self.topics[0].casefold(),
-                               self.item.casefold(), self.fact.casefold()])
+            return state_identity(self.private_topic, self.topics[0], self.item, self.fact)
 
     def dump(self):
         return json.dumps(asdict(self), ensure_ascii=False)

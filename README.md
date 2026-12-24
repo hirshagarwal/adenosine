@@ -8,7 +8,8 @@ Three operations — `read`, `write`, and `search` — are available through Pyt
 
 ```text
 adenosine/
-├── src/adenosine/         # Core Python package (memory, records, stores, semantics, cli, lighthouse)
+├── src/adenosine/         # Core Python package, consolidation, CLI and Lighthouse adapter
+├── examples/              # Try passage-to-fact consolidation with a pasted model reply
 ├── tests/                 # Unit & integration tests (memory, layers, library, stdio MCP, benchmarks)
 ├── benchmarks/            # Evaluation CLI (`python -m benchmarks`), corpus generator, metrics & reports
 │   └── fixtures/          # Committed public benchmark fixture (examples.jsonl)
@@ -57,6 +58,20 @@ with InMemoryStore() as store:
     agent.write("L1", "Prepare the agenda")
     print(agent.read().record.content)
 ```
+
+## Turn passages into facts
+
+Run `uv run examples/consolidate.py` to try [a single passage](examples/consolidate.py) in memory. Give the printed prompt to an LLM and paste its one-line JSON reply. The example shows the original evidence, the saved fact and the L1 directory.
+
+To automate this in your host, pass a function that takes a prompt and returns the model's JSON text.
+
+```python
+from adenosine.consolidation import consolidate
+
+state_ids = consolidate(store, complete, limit=20)
+```
+
+Each call processes up to 20 pending public passages by default. The [prompt and code](src/adenosine/consolidation.py) run only when called. Choose a model allowed to see the passage. See [consolidation](docs/architecture.md#consolidation) for retry and privacy behavior.
 
 ## Optional local embeddings (MiniLM)
 

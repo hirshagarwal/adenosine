@@ -1,6 +1,7 @@
-"""Local archive. Only memory and usage are authoritative. All indexes rebuild."""
+"""Local archive. Rebuild indexes without touching memory, usage or consolidation progress."""
 from collections import Counter
 import calendar
+from contextlib import nullcontext
 from heapq import nlargest
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from .records import Record, day, identifier, label, passages, strings
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory(ref TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage(ref TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS consolidated(ref TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS by_day ON usage(day DESC);
 CREATE TABLE IF NOT EXISTS catalog(
     ref TEXT PRIMARY KEY, kind TEXT, day TEXT, privacy TEXT, identity TEXT,
@@ -136,7 +138,8 @@ class SQLiteStore:
         self._index(r)
 
     def put(self, record):
-        with self.db:
+        # A consolidation transaction owns all state writes for one passage.
+        with nullcontext() if self.db.in_transaction else self.db:
             self._save(record)
             if record.kind != "context":
                 self._embed([record])
@@ -195,10 +198,16 @@ class SQLiteStore:
             AND NOT EXISTS(SELECT 1 FROM catalog n WHERE n.identity=c.identity
                             AND n.day>c.day AND n.day<=?)""", (ref, until, until, until, until)).fetchone())
 
+    def states_on(self, identity, date):
+        """Return all reports about one fact on the given day."""
+        for data, in self.db.execute("""
+                SELECT m.data FROM catalog c JOIN memory m ON m.ref=c.ref
+                WHERE c.identity=? AND c.day=?""", (identity, date)):
+            yield decode(data)
+
     def conflict(self, r):
-        return bool(self.db.execute("""
-            SELECT 1 FROM catalog WHERE identity=? AND day=? AND ref<>? LIMIT 1""",
-            (r.identity, r.date, r.ref)).fetchone())
+        # A revised source may confirm the same value with a new evidence ID.
+        return any(other.content != r.content for other in self.states_on(r.identity, r.date))
 
     def states(self, private, topic=None, until="9999-12-31", history=False):
         params = [private, until]
@@ -301,6 +310,7 @@ class SQLiteStore:
         if not confirm:
             return plan
         with self.db:
+            self.db.executemany("DELETE FROM consolidated WHERE ref=?", [(r,) for r in affected])
             self.db.executemany("DELETE FROM memory WHERE ref=?", [(r,) for r in affected])
             self.db.executemany("DELETE FROM usage WHERE ref=?", [(key,) for key in related])
             self._reindex(False)

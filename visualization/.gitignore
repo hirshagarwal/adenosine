@@ -1,0 +1,4 @@
+# Standalone snapshots include source text, questions and private test fixtures.
+/replay.html
+/replay.html.tmp
+/.local/
