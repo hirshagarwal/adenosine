@@ -1,8 +1,8 @@
-"""Trusted indexing and optional snapshot capture from a Lighthouse TranscriptStore."""
+"""Trusted indexing and optional transcript snapshot capture for Lighthouse."""
 from collections.abc import Mapping
 from typing import Any, Protocol
 
-from .records import ExternalExpansion, ExternalSource
+from .records import ExternalExpansion, ExternalSource, ExternalUnit
 from .storage import ExternalIndexStore, SnapshotStore
 from .stores import LighthouseStore as LighthouseStore
 from .units import transcript_units
@@ -73,6 +73,19 @@ def index_transcript(store: ExternalIndexStore, transcripts: TranscriptReader, t
         title=" ".join(first["title"].split())[:240], date=first["updated_at"][:10],
         topics=[" ".join(tag.split()) for tag in first["tags"][:16]],
         author=author, fidelity=fidelity, private_topic=private_topic,
+        expected_revision=expected_revision,
+    )
+
+
+def index_markdown(store: ExternalIndexStore, path: str, text: str, *, revision: str,
+                   title: str, date: str, author: str, private_topic: str | None = None,
+                   expected_revision: str | None = None) -> str:
+    """Index the complete Markdown file as a single verbatim L3 passage."""
+    source = ExternalSource("lighthouse", "markdown", path)
+    unit = ExternalUnit("document", f"chars:0:{len(text)}", text)
+    return store.index_external(
+        source, revision, [unit], replace=True, title=title, date=date,
+        author=author, fidelity="verbatim", private_topic=private_topic,
         expected_revision=expected_revision,
     )
 

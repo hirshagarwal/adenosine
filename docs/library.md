@@ -79,6 +79,10 @@ pages = memory.expand(store.evidence(ref)[0], before=1, after=1)
 
 This adapter reads a complete pinned Lighthouse revision to reconcile the index. Use it for initial sync and hosts with a paged text interface. Human/Assistant transcripts use exchange positions as keys. Appends keep those positions stable. For inserts and reordering, prefer native message IDs with the unit API. Expansion reads the pinned revision again. The reader must be authorized for that scope. For a private reader, supply the same `private_topic` to the indexer, `Memory` and `TranscriptAdapter`.
 
+Lighthouse can index a deeper memory file with `adenosine.lighthouse.index_markdown`.
+Pass its stable active-memory path, complete Markdown text, and revision. This stores
+one verbatim L3 passage per file, with character offsets into that revision.
+
 ## Import one approved snapshot
 
 The following host function accepts an existing Lighthouse `TranscriptStore` instance and a transcript ID. This standalone example uses a dedicated SQLite file. For a shared library, use the connection adapter above.
