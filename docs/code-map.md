@@ -360,9 +360,9 @@ End-to-end MCP calls over standard input and output.
 
 | Definition | What it does |
 |---|---|
-| [`StdioTests.test_three_tools_and_two_clients`](../tests/test_stdio.py#L15) | Check three tools and two clients |
-| [`StdioTests.test_three_tools_and_two_clients.run`](../tests/test_stdio.py#L19) | Exercise a client session |
-| [`StdioTests.test_three_tools_and_two_clients.run.call`](../tests/test_stdio.py#L29) | Dispatch a tool request |
+| [`StdioTests.test_tools_and_two_clients`](../tests/test_stdio.py#L15) | Check tool discovery and two clients |
+| [`StdioTests.test_tools_and_two_clients.run`](../tests/test_stdio.py#L19) | Exercise a client session |
+| [`StdioTests.test_tools_and_two_clients.run.call`](../tests/test_stdio.py#L29) | Dispatch a tool request |
 
 ## visualization
 

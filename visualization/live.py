@@ -21,12 +21,13 @@ import sys
 import threading
 from time import perf_counter
 from urllib.parse import parse_qs
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from adenosine import Memory, MiniLM, Page, Record, SQLiteStore  # noqa: E402
+from adenosine import FetchResult, Memory, MiniLM, Page, Record, SQLiteStore  # noqa: E402
 from adenosine.associations import Associations, Cluster  # noqa: E402
 from adenosine.conversations import import_conversations  # noqa: E402
 from adenosine.records import day, today  # noqa: E402
@@ -57,7 +58,10 @@ def short(value, depth=0):
     if isinstance(value, Record):
         return f"{value.kind} {value.ref}"
     if isinstance(value, Page):
-        return f"page {value.record.ref}" + (" (suggestion)" if value.reason else "")
+        return f"page {value.record.ref}" + (f" ({value.reason})" if value.reason else "")
+    if isinstance(value, FetchResult):
+        return dict(hits=len(value.hits), tokens=value.tokens, token_budget=value.token_budget,
+                    fetch_id=value.fetch_id)
     if isinstance(value, Cluster):
         return f"{value.ref} ({len(value.passages)} passages, {value.strength:.2f})"
     if isinstance(value, Associations):
@@ -230,6 +234,7 @@ class Lab:
         self.mode = "database" if self.args.db else mode
         self.now = START_DATE if mode in ("seed", "corpus") else today()
         self.import_report = None
+        self.archive_id = uuid4().hex
         self.log.clear()
         self.store = SQLiteStore(self.args.db or ":memory:", self.encoder)
         self.memory = Memory(self.store, author="inspector", clock=lambda: self.now)
@@ -245,11 +250,13 @@ class Lab:
     def instrument(self):
         t = self.tracer
         self.store.db.set_trace_callback(t.on_sql)
-        for name in ("read", "write", "search", "clusters", "_associations", "_flags", "_context",
+        for name in ("read", "expand", "write", "fetch", "search", "record_retrieval", "clusters",
+                     "_associations", "_flags", "_context", "_rank", "_intent", "_pack",
                      "_layer_two", "_topic_view", "_suggest", "_cluster_search", "_record_use",
                      "_score_parts", "_get"):
             t.wrap(self.memory, name, "memory")
-        for name in ("get", "put", "ingest", "evidence", "remember", "uses", "is_current",
+        for name in ("get", "put", "ingest", "evidence", "remember", "uses", "_remember_retrieval",
+                     "_remember_fetch", "_remember_expansion", "is_current",
                      "states_on", "conflict", "states", "candidates", "_save", "_embed", "_index"):
             t.wrap(self.store, name, "store")
 
@@ -334,6 +341,7 @@ class Lab:
         for i, (data, done) in enumerate(rows, offset):
             p = decode(data)
             result.append(dict(ref=p.ref, index=i, speaker=p.speaker, text=p.content[:320],
+                               exchange=bool(p.turns),
                                start=p.start, end=p.end, consolidated=bool(done)))
         return result
 
@@ -376,33 +384,44 @@ class Lab:
             labels[key] = event["question"]
             uses.append(dict(ref=key, weight=assoc.weights[key], **event))
         counts["use"] = len(uses)
+        counts["retrieval"] = len(assoc.turns)
         clusters = []
         members = set()
         for c in assoc.clusters():
             labels[c.ref] = c.title
             members.update(c.members)
-            clusters.append(dict(ref=c.ref, title=c.title, members=list(c.members), uses=c.uses,
+            clusters.append(dict(ref=c.ref, title=c.title, members=list(c.members), uses=c.uses, retrievals=c.retrievals,
                                  strength=c.strength, last=c.last_activated))
-        edges = []
-        for (a, b), support, keys in assoc.pairs(include_weak=True):
+        edges = {}
+        for pair, support, keys in assoc.pairs(include_weak=True):
+            a, b = pair
             # Above-threshold links to facts or obsolete passages do not form L2 groups.
             strong = support >= policy.min_support
-            edges.append(dict(a=a, b=b, support=support, uses=keys, strong=strong,
-                              promoted=strong and a in members and b in members))
-        edges.sort(key=lambda e: -e["support"])
+            edges[pair] = dict(a=a, b=b, support=support, uses=keys, strong=strong,
+                               promoted=strong and a in members and b in members)
+        for pair, support, turns in assoc.retrieval_pairs(include_weak=True):
+            a, b = pair
+            edge = edges.setdefault(pair, dict(a=a, b=b, support=0, uses=[], strong=False, promoted=False))
+            strong = support >= policy.retrieval_min_support
+            edge["automatic"] = dict(support=support, turns=turns, strong=strong,
+                                     grouped=strong and a in members and b in members)
+        edges = sorted(edges.values(), key=lambda e: -max(e["support"], e.get("automatic", {}).get("support", 0)))
         l1 = store.get("L1")
         context = m.read("L1")
         # Resolve citations outside the preview window without scanning the archive.
         refs = {ref for u in uses for ref in u["looked_up"]}
+        refs.update(ref for e in edges for ref in (e["a"], e["b"]))
         refs.update(ref for s in states for ref in s["evidence"])
         refs.update(context.record.evidence)
         for ref in refs - labels.keys():
             r = store.get(ref)
             if r and not r.private_topic and r.title:
                 labels[ref] = record_label(r)
-        return dict(now=self.now, mode=self.mode, persistent=bool(self.args.db),
+        return dict(now=self.now, mode=self.mode, persistent=bool(self.args.db), archiveId=self.archive_id,
+                    fetchSupported=True,
                     imported=self.import_report, sourcePage=SOURCE_PAGE,
-                    policy=dict(min_support=policy.min_support, half_life_days=policy.half_life_days),
+                    policy=dict(min_support=policy.min_support, half_life_days=policy.half_life_days,
+                                retrieval_min_support=policy.retrieval_min_support),
                     encoder=self.encoder_note, semantic=self.encoder is not None,
                     counts=counts, labels=labels, sources=sources,
                     states=states, uses=uses, edges=edges, clusters=clusters,
@@ -415,7 +434,8 @@ class Lab:
         handler = getattr(self, "op_" + op, None)
         if handler is None and op != "conversations":
             raise ValueError(f"Unknown operation {op}")
-        before = None if op in ("read", "search") else self.snapshot()
+        read_only = op in ("read", "expand") or (op in ("fetch", "search") and not params.get("conversation_id"))
+        before = None if read_only else self.snapshot()
         entry = dict(id=next(self.ids), op=op, params=params, now=self.now)
         # Bulk operations can issue millions of SQL statements. Keep just the report.
         bulk = op in ("conversations", "reset")
@@ -435,7 +455,7 @@ class Lab:
                 entry["error"] = f"{type(error).__name__}: {error}"
         entry["trace"] = collapse(root)
         entry["ms"] = root["ms"]
-        entry["scores"] = self.ranking(entry) if op == "search" else []
+        entry["scores"] = self.ranking(entry) if op in ("fetch", "search") else []
         after = self.snapshot()
         entry["changes"] = diff(before, after) if before else []
         self.log.append(entry)
@@ -443,21 +463,42 @@ class Lab:
         return entry, after
 
     def ranking(self, entry):
-        returned = [h["record"]["ref"] for h in (entry.get("result") or {}).get("direct", [])]
+        key = "hits" if entry["op"] == "fetch" else "direct"
+        returned = {h["record"]["ref"] for h in (entry.get("result") or {}).get(key, [])}
         rows = [dict(s, total=sum(s["parts"].values()), returned=s["ref"] in returned)
                 for s in self.tracer.scores]
         rows.sort(key=lambda r: r["ref"])
         rows.sort(key=lambda r: (r["total"], r["date"]), reverse=True)
         return rows
 
-    def op_search(self, query, limit=5, kind=None, semantic=True, suggest=True, as_of=None, history=False):
+    def op_fetch(self, query, limit=5, token_budget=2000, semantic=True, associations=True, intent=True,
+                 archive_id=None, conversation_id=None, turn_id=None, prompt=None, fetch_id=None):
+        self.check_archive(archive_id)
+        return self.memory.fetch(query, limit, token_budget=token_budget, semantic=semantic,
+                                 associations=associations, intent=intent, conversation_id=conversation_id,
+                                 turn_id=turn_id, prompt=prompt, fetch_id=fetch_id).public()
+
+    def check_archive(self, archive_id):
+        if archive_id is not None and archive_id != self.archive_id:
+            raise ValueError("The archive was reset. Run the query again in the new conversation.")
+
+    def op_search(self, query, limit=5, kind=None, semantic=True, suggest=True, as_of=None, history=False,
+                  archive_id=None, conversation_id=None, turn_id=None):
+        self.check_archive(archive_id)
+        if (conversation_id is None) != (turn_id is None):
+            raise ValueError("Learning requires both a conversation and a turn ID")
         hits = self.memory.search(query, int(limit), kind=kind or None, semantic=semantic,
-                                  suggest=suggest, as_of=as_of or None, history=history)
+                                  suggest=suggest, as_of=as_of or None, history=history,
+                                  conversation_id=conversation_id, turn_id=turn_id)
         return dict(direct=[h.public() for h in hits if not h.reason],
                     suggestion=next((h.public() for h in hits if h.reason), None))
 
     def op_read(self, ref="L1", as_of=None, history=False, offset=0):
         return self.memory.read(ref, as_of=as_of or None, history=history, offset=int(offset)).public()
+
+    def op_expand(self, exchange_id, fetch_id=None, archive_id=None):
+        self.check_archive(archive_id)
+        return [result.public() for result in self.memory.expand(exchange_id, fetch_id=fetch_id)]
 
     def op_use(self, question, looked_up=(), helpful=()):
         return dict(ref=self.memory.write("use", question, looked_up=list(looked_up), helpful=list(helpful)))
@@ -533,21 +574,33 @@ def diff(before, after):
         if u["ref"] not in old_uses:
             add("added", f"Use recorded: “{u['question']}” — {len(u['helpful'])} helpful of "
                 f"{len(u['looked_up'])} opened", [u["ref"], *u["helpful"]])
+    captured = after["counts"]["retrieval"] - before["counts"]["retrieval"]
+    if captured > 0 and before["archiveId"] == after["archiveId"] and before["now"] == after["now"]:
+        add("added", "Retrieval turn captured for cross-turn learning", [])
     old_edges = {(e["a"], e["b"]): e for e in before["edges"]}
     new_edges = {(e["a"], e["b"]): e for e in after["edges"]}
     for key, e in new_edges.items():
         prior = old_edges.get(key)
         a, b = (name.get(r, r) for r in key)
-        if prior is None:
+        if e["uses"] and (prior is None or not prior["uses"]):
             add("weight", f"New link {a} ↔ {b}: support {e['support']:.2f}"
                 + (" — promoted" if e["promoted"] else " — outside L2" if e["strong"]
                    else f" (needs {after['policy']['min_support']})"), key)
-        elif prior["promoted"] != e["promoted"] or abs(prior["support"] - e["support"]) > 1e-9:
+        elif prior and (prior["promoted"] != e["promoted"] or abs(prior["support"] - e["support"]) > 1e-9):
             change = ""
             if e["promoted"] != prior["promoted"]:
                 change = (" — promoted into L2" if e["promoted"] else
                           " — no longer eligible" if e["strong"] else " — fell below threshold")
             add("weight", f"Link {a} ↔ {b}: {prior['support']:.2f} → {e['support']:.2f}{change}", key)
+        automatic = e.get("automatic")
+        old_auto = prior.get("automatic") if prior else None
+        if automatic and automatic != old_auto:
+            start = f"{old_auto['support']:.2f} → " if old_auto else ""
+            status = "in group" if automatic["grouped"] else "outside groups" if automatic["strong"] else "forming"
+            add("weight", f"Automatic link {a} ↔ {b}: support {start}{automatic['support']:.3f} ({status})", key)
+    for key, e in old_edges.items():
+        if e.get("automatic") and not new_edges.get(key, {}).get("automatic"):
+            add("removed", f"Automatic link {name.get(key[0], key[0])} ↔ {name.get(key[1], key[1])} expired", key)
     old_clusters = {c["ref"]: c for c in before["clusters"]}
     new_clusters = {c["ref"]: c for c in after["clusters"]}
     # Cluster IDs hash their membership, so a group that gains or loses a passage gets a new ID.

@@ -9,16 +9,23 @@ from math import fsum, isfinite
 from .records import Record
 
 
+_RETRIEVAL_RANK_WEIGHTS = (1.0, .7, .4)
+_RETRIEVAL_DISTANCE_WEIGHTS = (1.0, .7, .4)
+
+
 @dataclass(frozen=True)
 class AssociationPolicy:
     min_support: float = 1.25
     half_life_days: float = 90
+    retrieval_min_support: float = .4
 
     def __post_init__(self):
         if not isfinite(self.min_support) or self.min_support <= 1:
             raise ValueError("Pair support must exceed one request")
         if not isfinite(self.half_life_days) or self.half_life_days <= 0:
             raise ValueError("Expected a positive half-life")
+        if not isfinite(self.retrieval_min_support) or self.retrieval_min_support <= 0:
+            raise ValueError("Expected positive retrieval support")
 
     def weight(self, when, now):
         age = (date.fromisoformat(now) - date.fromisoformat(when)).days
@@ -72,14 +79,15 @@ class Cluster:
 
 class Associations:
     """One date-bounded snapshot of public feedback, shared by links and L2."""
-    def __init__(self, store, now, policy):
+    def __init__(self, store, now, policy, *, exclude_turn=None):
         self.store = store
         self.now = now
         self.policy = policy
         self.events = dict(store.uses(until=now))
         self.weights = {key: policy.weight(event["date"], now)
                         for key, event in self.events.items()}
-        self.turns = dict(store.retrievals(until=now, include_prompt=False))
+        self.turns = {key: event for key, event in store.retrievals(until=now, include_prompt=False)
+                      if (event["conversation_id"], event["turn_id"]) != exclude_turn}
         self.turn_weights = {key: policy.weight(event["timestamp"][:10], now)
                              for key, event in self.turns.items()}
 
@@ -98,26 +106,38 @@ class Associations:
             if include_weak or strength >= self.policy.min_support:
                 yield pair, strength, uses
 
-    def retrieval_pairs(self, target=None):
-        """One vote per pair of turns, dated to the later turn."""
-        windows = defaultdict(lambda: deque(maxlen=3))
+    def retrieval_pairs(self, target=None, *, include_weak=False):
+        """Yield rank- and distance-weighted links, dated to the later turn."""
+        max_distance = len(_RETRIEVAL_DISTANCE_WEIGHTS)
+        windows = defaultdict(lambda: deque(maxlen=max_distance))
         proofs = defaultdict(list)
         for key, event in self.turns.items():
             recent = windows[event["conversation_id"]]
-            for previous, earlier in recent:
+            position = event["position"]
+            ranked = tuple(zip(event["direct"], _RETRIEVAL_RANK_WEIGHTS))
+            for previous, earlier_position, earlier_ranked in recent:
                 # Forgotten events leave gaps, never new links.
-                if event["position"] - earlier["position"] > 3:
+                distance = position - earlier_position
+                if distance > max_distance:
                     continue
-                pairs = {tuple(sorted((a, b))) for a in earlier["direct"] for b in event["direct"]
-                         if a != b and (target is None or target in (a, b))}
-                for pair in pairs:
-                    proofs[pair].append((previous, key))
-            recent.append((key, event))
+                pairs = {}
+                for a, earlier_weight in earlier_ranked:
+                    for b, weight in ranked:
+                        if a == b or (target is not None and target not in (a, b)):
+                            continue
+                        pair = tuple(sorted((a, b)))
+                        # The same passages can appear in both orders across these turns.
+                        pairs[pair] = max(pairs.get(pair, 0), earlier_weight * weight)
+                distance_weight = _RETRIEVAL_DISTANCE_WEIGHTS[distance - 1]
+                age_weight = self.turn_weights[key]
+                for pair, rank_weight in pairs.items():
+                    proofs[pair].append((previous, key, rank_weight * distance_weight * age_weight))
+            recent.append((key, position, ranked))
         for pair, observations in proofs.items():
-            support = fsum(self.turn_weights[key] for _, key in observations)
-            if support >= .5:
-                refs = dict.fromkeys(k for observation in reversed(observations)
-                                     for k in reversed(observation))
+            support = fsum(weight for _, _, weight in observations)
+            if include_weak or support >= self.policy.retrieval_min_support:
+                refs = dict.fromkeys(ref for previous, key, _ in reversed(observations)
+                                     for ref in (key, previous))
                 yield pair, support, list(refs)
 
     def _edges(self, target=None):

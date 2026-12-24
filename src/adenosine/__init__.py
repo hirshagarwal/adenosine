@@ -1,11 +1,13 @@
 """Local memory for embedded applications and standalone clients."""
 from .associations import AssociationPolicy, Cluster
 from .memory import Memory, estimate_tokens
-from .records import Page, Record
+from .records import (ExternalExpansion, ExternalReference, ExternalSource, ExternalUnit,
+                      FetchResult, Page, Record, Turn)
 from .semantics import MiniLM
 from .stores import InMemoryStore, SQLiteStore
 
 __all__ = [
-    "InMemoryStore", "Memory", "MiniLM", "Page", "Record", "SQLiteStore",
+    "ExternalExpansion", "ExternalReference", "ExternalSource", "ExternalUnit",
+    "FetchResult", "InMemoryStore", "Memory", "MiniLM", "Page", "Record", "SQLiteStore", "Turn",
     "AssociationPolicy", "Cluster", "estimate_tokens",
 ]

@@ -38,6 +38,56 @@ class LiveInspectorTests(unittest.TestCase):
         self.assertEqual(set(ranked), set(returned))
         self.assertEqual(entry["changes"], [])
 
+    def test_fetch_returns_budgeted_context_and_learns_from_direct_matches(self):
+        self.lab.open("demo")
+        ids = dict(archive_id=self.lab.archive_id, conversation_id="tab-chat")
+        for turn, query in enumerate(("boarding", "bikes"), 1):
+            params = dict(ids, query=query, turn_id=str(turn), fetch_id=f"lookup-{turn}")
+            entry, snap = self.lab.run("fetch", params)
+            self.assertTrue(entry["ok"], entry.get("error"))
+            self.assertEqual(entry["result"]["fetch_id"], params["fetch_id"])
+            self.assertEqual(snap["counts"]["retrieval"], turn)
+            self.assertEqual(len(snap["clusters"]), turn - 1)
+        replay, snap = self.lab.run("fetch", params)
+        self.assertTrue(replay["ok"], replay.get("error"))
+        self.assertEqual(replay["changes"], [])
+        self.assertEqual(len(list(self.lab.store.fetches())), 2)
+        self.assertEqual(snap["counts"]["retrieval"], 2)
+
+        entry, snap = self.lab.run("fetch", {"query": "boarding", "token_budget": 30})
+        self.assertTrue(entry["ok"], entry.get("error"))
+        result = entry["result"]
+        self.assertEqual(result["token_budget"], 30)
+        self.assertLessEqual(result["tokens"], 30)
+        self.assertIsNone(result["fetch_id"])
+        direct, related = result["hits"]
+        self.assertEqual(direct["reason"], "direct")
+        self.assertEqual(related["reason"], "association via " + direct["record"]["ref"])
+        self.assertTrue(any(row["returned"] for row in entry["scores"]))
+        self.assertTrue(any(span["name"] == "memory.fetch" for span in entry["trace"]["children"]))
+        self.assertEqual(entry["changes"], [])
+        self.assertEqual(snap["counts"]["retrieval"], 2)
+
+        self.lab.run("reset", {"mode": "demo"})
+        stale, snap = self.lab.run("fetch", params)
+        self.assertFalse(stale["ok"])
+        self.assertEqual(snap["counts"]["retrieval"], 0)
+
+    def test_expand_can_record_context_on_the_fetch_that_delivered_it(self):
+        self.lab.open("empty")
+        source = self.lab.op_ingest("Human: Alpha\nAssistant: One\nHuman: Beta\nAssistant: Two", "Chat")
+        anchor, following = source["passages"]
+        fetch, _ = self.lab.run("fetch", dict(query=anchor, conversation_id="tab", turn_id="1"))
+        self.assertTrue(fetch["ok"], fetch.get("error"))
+        fetch_id = fetch["result"]["fetch_id"]
+        expanded, snap = self.lab.run("expand", dict(exchange_id=anchor, fetch_id=fetch_id))
+        self.assertTrue(expanded["ok"], expanded.get("error"))
+        self.assertEqual([p["record"]["ref"] for p in expanded["result"]], [anchor, following])
+        event = dict(self.lab.store.fetches())[fetch_id]
+        self.assertEqual(event["expansions"][0]["refs"], [anchor, following])
+        self.assertEqual(snap["counts"]["retrieval"], 1)
+        self.assertFalse(snap["edges"])
+
     def test_feedback_promotes_then_decays(self):
         hiring = next(s for s in self.lab.snapshot()["sources"] if s["title"] == "Hiring sync")
         passages = [p["ref"] for p in hiring["passages"][:2]]  # no seeded feedback here
@@ -57,7 +107,7 @@ class LiveInspectorTests(unittest.TestCase):
         self.lab.open("demo")
         snap = self.lab.snapshot()
         self.assertEqual(snap["imported"]["imported"], 2)
-        self.assertEqual(snap["counts"]["passage"], 4)
+        self.assertEqual(snap["counts"]["passage"], 2)
         self.assertEqual(snap["clusters"], [])
         self.assertFalse(snap["l1"]["directory"])
         questions = ("What time does the morning ferry leave Pier 9 and are bikes welcome?",
@@ -66,7 +116,7 @@ class LiveInspectorTests(unittest.TestCase):
             e, _ = self.lab.run("search", {"query": question, "kind": "passage"})
             self.assertEqual(e["changes"], [])
             helpful = [p["record"]["ref"] for p in e["result"]["direct"][:2]
-                       if p["record"]["speaker"] == "Assistant"]
+                       if [t["speaker"] for t in p["record"]["turns"]] == ["Human", "Assistant"]]
             self.assertEqual(len(helpful), 2)
             e, snap = self.lab.run("use", dict(question=question, looked_up=helpful, helpful=helpful))
             self.assertTrue(e["ok"], e.get("error"))
@@ -78,7 +128,7 @@ class LiveInspectorTests(unittest.TestCase):
         _, snap = self.lab.run("clock", {"days": 90})
         self.assertEqual(snap["clusters"], [])
         self.assertFalse(snap["l1"]["directory"])
-        self.assertEqual(snap["counts"]["passage"], 4)
+        self.assertEqual(snap["counts"]["passage"], 2)
 
         args = dict(content="Reserve a bike space", topic="Travel", item="Ferry",
                     fact="Reservation", evidence=helpful)
@@ -100,6 +150,91 @@ class LiveInspectorTests(unittest.TestCase):
         self.assertTrue(snap["edges"][0]["strong"])
         self.assertFalse(snap["edges"][0]["promoted"])
         self.assertFalse(snap["clusters"])
+
+    def test_search_turns_update_l2_without_explicit_feedback(self):
+        self.lab.open("demo")
+        ids = {"archive_id": self.lab.archive_id, "conversation_id": "tab-chat"}
+        first, second = [s["passages"][0]["ref"] for s in self.lab.sources()]
+        start, snap = self.lab.run("search", dict(ids, query=first, turn_id="1"))
+        self.assertTrue(start["ok"], start.get("error"))
+        self.assertEqual(snap["counts"]["retrieval"], 1)
+        self.assertEqual(snap["clusters"], [])
+        finish, snap = self.lab.run("search", dict(ids, query=second, turn_id="2"))
+        self.assertTrue(finish["ok"], finish.get("error"))
+        self.assertEqual(snap["counts"]["retrieval"], 2)
+        self.assertFalse(snap["uses"])
+        edge, = snap["edges"]
+        self.assertEqual({edge["a"], edge["b"]}, {first, second})
+        self.assertEqual(edge["automatic"]["support"], 1)
+        self.assertTrue(edge["automatic"]["grouped"])
+        group, = snap["clusters"]
+        self.assertEqual(set(group["retrievals"]), set(edge["automatic"]["turns"]))
+        self.assertTrue(snap["l1"]["directory"])
+        self.assertTrue(any("Automatic link" in c["text"] for c in finish["changes"]))
+        l2, _ = self.lab.run("read", {"ref": "L2"})
+        self.assertIn(group["ref"], l2["result"]["record"]["content"])
+        replay, snap = self.lab.run("search", dict(ids, query=second, turn_id="2"))
+        self.assertEqual(replay["changes"], [])
+        self.assertEqual(snap["counts"]["retrieval"], 2)
+        _, snap = self.lab.run("use", dict(question="Ferry", helpful=[first, second], looked_up=[first, second]))
+        self.assertEqual(len(snap["uses"]), 1)
+        self.assertEqual(snap["edges"][0]["support"], 1)
+        self.assertEqual(snap["edges"][0]["automatic"], edge["automatic"])
+
+    def test_ranked_links_distinguish_weak_pairs_inside_a_group(self):
+        self.lab.open("empty")
+        def hits(term):
+            source = self.lab.store.ingest(
+                "\n\n".join(f"{term} {i}" for i in range(20)), title=term,
+                date=self.lab.now, media="document", author="test", fidelity="verbatim")
+            return self.lab.store.evidence(source)
+
+        left, right = hits("boarding"), hits("salary")
+        for turn, direct in enumerate((left, right)):
+            self.lab.memory.record_retrieval("demo", str(turn), "query", direct)
+        snap = self.lab.snapshot()
+        group, = snap["clusters"]
+        self.assertEqual(set(group["members"]), set(left[:3] + right[:3]))
+        self.assertEqual(len(snap["edges"]), 9)
+        self.assertEqual(sum(e["automatic"]["grouped"] for e in snap["edges"]), 6)
+        self.assertEqual(snap["policy"]["retrieval_min_support"], .4)
+
+    def test_search_turns_respect_conversation_history_and_reset(self):
+        self.lab.open("demo")
+        first, second = [s["passages"][0]["ref"] for s in self.lab.sources()]
+        archive = self.lab.archive_id
+        for query, conversation in [(first, "first-chat"), (second, "new-chat")]:
+            entry, snap = self.lab.run("search", dict(query=query, archive_id=archive,
+                                                     conversation_id=conversation, turn_id="1"))
+            self.assertTrue(entry["ok"], entry.get("error"))
+        self.assertEqual(snap["counts"]["retrieval"], 2)
+        self.assertFalse(snap["edges"])
+        for options in [{"history": True}, {"as_of": self.lab.now}]:
+            entry, snap = self.lab.run("search", dict(query=second, archive_id=archive,
+                                                     conversation_id="first-chat", turn_id="2", **options))
+            self.assertTrue(entry["ok"], entry.get("error"))
+            self.assertEqual(entry["changes"], [])
+            self.assertEqual(snap["counts"]["retrieval"], 2)
+        self.lab.run("reset", {"mode": "demo"})
+        entry, snap = self.lab.run("search", dict(query=second, archive_id=archive,
+                                                 conversation_id="first-chat", turn_id="2"))
+        self.assertFalse(entry["ok"])
+        self.assertEqual(snap["counts"]["retrieval"], 0)
+
+    def test_inspector_expands_and_pages_long_exchanges(self):
+        self.lab.open("empty")
+        text = "Human: First\nAssistant: " + "🧭" * 4200 + "\nHuman: Second\nAssistant: Done"
+        source = self.lab.op_ingest(text, "Chat")
+        first, second = source["passages"]
+        entry, _ = self.lab.run("expand", {"exchange_id": second})
+        self.assertTrue(entry["ok"], entry.get("error"))
+        early, late = entry["result"]
+        self.assertEqual([early["record"]["ref"], late["record"]["ref"]], [first, second])
+        self.assertEqual(early["next_offset"], 4000)
+        tail = self.lab.op_read(first, offset=early["next_offset"])
+        self.assertEqual(early["record"]["content"] + tail["record"]["content"], text[:late["record"]["start"]])
+        self.assertEqual(entry["changes"], [])
+        self.assertEqual(list(self.lab.store.uses()), [])
 
     def test_snapshot_and_browsing_are_bounded_and_public(self):
         self.lab.open("empty")
@@ -146,7 +281,7 @@ class LiveInspectorTests(unittest.TestCase):
                     upload = json.dumps(rows)
                     first = post(upload)
                     self.assertTrue(first["entry"]["ok"])
-                    self.assertEqual(first["snapshot"]["counts"]["passage"], 4)
+                    self.assertEqual(first["snapshot"]["counts"]["passage"], 2)
                     self.assertNotIn("SECRET", json.dumps(first))
                     self.assertEqual(post(upload)["entry"]["result"]["unchanged"], 2)
                     rows[0]["name"] = "Edited"

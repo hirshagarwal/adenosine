@@ -1,5 +1,7 @@
-"""Trusted, one-way capture from a Lighthouse TranscriptStore."""
+"""Trusted indexing and optional snapshot capture from a Lighthouse TranscriptStore."""
+from .records import ExternalExpansion, ExternalSource
 from .stores import SQLiteStore
+from .units import transcript_units
 
 
 def ingest_transcript(store: SQLiteStore, transcripts, transcript_id: str, *,
@@ -17,6 +19,18 @@ def ingest_transcript(store: SQLiteStore, transcripts, transcript_id: str, *,
         if not prior or prior.origin != origin:
             raise ValueError("Expected a prior snapshot of this transcript")
 
+    first, text = _read_transcript(transcripts, transcript_id, revision)
+    # Lighthouse allows longer titles and more tags than the archive.
+    title = " ".join(first["title"].split())[:240]
+    topics = [" ".join(tag.split()) for tag in first["tags"][:16]]
+    return store.ingest(text, title=title, topics=topics, media="transcript",
+                        date=date or first["updated_at"][:10], author=author,
+                        origin=origin, fidelity=fidelity, private_topic=private_topic,
+                        replaces=replaces)
+
+
+def _read_transcript(transcripts, transcript_id, revision):
+    """Read one complete, revision-pinned transcript before updating the index."""
     offset = 0
     chunks = []
     while True:
@@ -37,11 +51,38 @@ def ingest_transcript(store: SQLiteStore, transcripts, transcript_id: str, *,
             break
         if not chunk or page["next_offset"] != offset or offset >= first["chars"]:
             raise ValueError("Invalid transcript pagination")
+    return first, "".join(chunks)
 
-    # Lighthouse allows longer titles and more tags than the archive.
-    title = " ".join(first["title"].split())[:240]
-    topics = [" ".join(tag.split()) for tag in first["tags"][:16]]
-    return store.ingest("".join(chunks), title=title, topics=topics, media="transcript",
-                        date=date or first["updated_at"][:10], author=author,
-                        origin=origin, fidelity=fidelity, private_topic=private_topic,
-                        replaces=replaces)
+
+def index_transcript(store, transcripts, transcript_id, *, author, fidelity,
+                     private_topic=None, revision=None, expected_revision=None):
+    """Reconcile a complete Lighthouse revision without storing the L4 transcript."""
+    first, text = _read_transcript(transcripts, transcript_id, revision)
+    return store.index_external(
+        ExternalSource("lighthouse", "transcript", transcript_id),
+        str(first["revision"]), transcript_units(text), replace=True,
+        title=" ".join(first["title"].split())[:240], date=first["updated_at"][:10],
+        topics=[" ".join(tag.split()) for tag in first["tags"][:16]],
+        author=author, fidelity=fidelity, private_topic=private_topic,
+        expected_revision=expected_revision,
+    )
+
+
+class TranscriptAdapter:
+    """Resolve a pinned window through a host-authorized Lighthouse reader."""
+
+    def __init__(self, transcripts, *, private_topic=None):
+        self.transcripts = transcripts
+        self.private_topic = private_topic
+
+    def expand(self, reference, *, private_topic, before, after):
+        if private_topic != self.private_topic:
+            raise PermissionError("Transcript reader scope mismatch")
+        _, text = _read_transcript(self.transcripts, reference.source.source_id,
+                                   int(reference.revision))
+        units = list(transcript_units(text))
+        for i, unit in enumerate(units):
+            if unit.key == reference.key and unit.locator == reference.locator:
+                window = units[max(0, i - before):i + after + 1]
+                return ExternalExpansion(reference, private_topic, tuple(window))
+        raise ValueError("Exchange missing from the pinned transcript")

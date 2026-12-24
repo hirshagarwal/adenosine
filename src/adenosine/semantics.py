@@ -20,14 +20,28 @@ class MiniLM:
         options.intra_op_num_threads = 2
         self.session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
 
-    def encode(self, texts):
+    def _token_sums(self, batch):
         np = self.np
-        batch = self.tokenizer.encode_batch(texts)
         ids = np.asarray([t.ids for t in batch], dtype=np.int64)
         mask = np.asarray([t.attention_mask for t in batch], dtype=np.int64)
         inputs = {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)}
         hidden = self.session.run(None, {i.name: inputs[i.name] for i in self.session.get_inputs()})[0]
-        vectors = (hidden * mask[:, :, None]).sum(axis=1) / mask.sum(axis=1, keepdims=True)
+        return (hidden * mask[:, :, None]).sum(axis=1)
+
+    def encode(self, texts, *, exchanges=()):
+        """Pool all token windows of an exchange into one searchable L3 vector."""
+        np = self.np
+        batch = self.tokenizer.encode_batch(texts)
+        sums = self._token_sums(batch)
+        counts = np.array([sum(t.attention_mask) for t in batch])
+        # Keep model batches bounded even for a single very long answer.
+        for i in exchanges:
+            overflow = batch[i].overflowing
+            for start in range(0, len(overflow), 32):
+                windows = overflow[start:start + 32]
+                sums[i] += self._token_sums(windows).sum(axis=0)
+                counts[i] += sum(sum(t.attention_mask) for t in windows)
+        vectors = sums / counts[:, None]
         vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
         return [row.tobytes() for row in vectors.astype("<f4")]
 

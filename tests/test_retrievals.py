@@ -1,4 +1,4 @@
-"""Conversation-based L2 learning, independent of ranking and feedback."""
+"""Conversation-based L2 learning from ranked results, independent of feedback."""
 from datetime import datetime
 import json
 from pathlib import Path
@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from adenosine import InMemoryStore, Memory, SQLiteStore
+from adenosine.associations import Associations
 
 
 class RetrievalTests(unittest.TestCase):
@@ -26,6 +27,11 @@ class RetrievalTests(unittest.TestCase):
 
     def links(self, ref):
         return dict(json.loads(self.memory.read("links:" + ref).record.content))
+
+    def retrieval_pairs(self, target=None, *, include_weak=False):
+        snapshot = Associations(self.store, self.now, self.memory._policy)
+        return {frozenset(pair): (support, proofs)
+                for pair, support, proofs in snapshot.retrieval_pairs(target, include_weak=include_weak)}
 
     def test_anima_buildup_retry_and_persistent_replay(self):
         record = self.memory.record_retrieval
@@ -57,8 +63,81 @@ class RetrievalTests(unittest.TestCase):
                 self.assertEqual(list(restored.retrievals()), events)
                 self.assertEqual(Memory(restored, clock=lambda: self.now).clusters(), [group])
         record("career", "4", "What's next on Strata?", [self.d])
-        # The naive three-turn window includes this known topic switch.
+        # A top-ranked result can still form a link at distance three.
         self.assertEqual(set(self.links(self.d)), {self.a, self.b, self.c})
+
+    def test_rank_weights_and_threshold_keep_all_direct_refs_in_log(self):
+        earlier = [self.a, self.b, self.c, self.d]
+        later = [self.capture(f"Later memo {rank}") for rank in range(1, 5)]
+        record = self.memory.record_retrieval
+        first = record("career", "1", "One", earlier)
+        second = record("career", "2", "Two", later)
+        events = list(self.store.retrievals())
+        self.assertEqual([event["direct"] for _, event in events], [earlier, later])
+
+        qualifying = self.retrieval_pairs()
+        observed = self.retrieval_pairs(include_weak=True)
+        weights = ((1, .7, .4), (.7, .49, .28), (.4, .28, .16))
+        self.assertEqual(len(observed), 9)
+        self.assertEqual(len(qualifying), 6)
+        for row, scores in enumerate(weights):
+            for column, expected in enumerate(scores):
+                pair = frozenset((earlier[row], later[column]))
+                support, proofs = observed[pair]
+                self.assertAlmostEqual(support, expected)
+                self.assertEqual(proofs, [second, first])
+                self.assertEqual(pair in qualifying, expected >= .4)
+        self.assertFalse(self.links(self.d))
+        self.assertFalse(self.links(later[-1]))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ranked.db"
+            self.store.backup(path)
+            with SQLiteStore(path) as restored:
+                restored.rebuild()
+                self.assertEqual(list(restored.retrievals()), events)
+                snapshot = Associations(restored, self.now, self.memory._policy)
+                self.assertEqual({frozenset(pair): (support, proofs) for pair, support, proofs
+                                  in snapshot.retrieval_pairs(include_weak=True)}, observed)
+
+    def test_turn_distance_and_later_turn_decay_multiply_rank_weights(self):
+        others = [self.capture(f"Follow-up memo {turn}") for turn in range(2, 6)]
+        record = self.memory.record_retrieval
+        record("career", "1", "One", [self.a, self.b])
+        self.now = "2026-01-02"
+        for turn, ref in enumerate(others, 2):
+            record("career", str(turn), f"Turn {turn}", [ref])
+        self.now = "2026-04-02"
+        for ref, rank_weight in ((self.a, 1), (self.b, .7)):
+            observed = self.retrieval_pairs(ref, include_weak=True)
+            self.assertEqual(len(observed), 3)
+            for other, distance_weight in zip(others, (1, .7, .4)):
+                support, _ = observed[frozenset((ref, other))]
+                self.assertAlmostEqual(support, rank_weight * distance_weight * .5)
+        self.assertEqual(self.links(self.b), {})
+        self.assertEqual(set(self.links(self.a)), {others[0]})
+
+    def test_weak_rank_observations_accumulate_across_turn_pairs(self):
+        record = self.memory.record_retrieval
+        first = record("career", "1", "One", [self.c, self.a])
+        second = record("career", "2", "Two", [self.c, self.d, self.b])
+        pair = frozenset((self.a, self.b))
+        self.assertAlmostEqual(self.retrieval_pairs(include_weak=True)[pair][0], .28)
+        self.assertNotIn(self.b, self.links(self.a))
+        third = record("career", "3", "Three", [self.c, self.a])
+        support, proofs = self.retrieval_pairs()[pair]
+        self.assertAlmostEqual(support, .56)
+        self.assertEqual(proofs, [third, second, first])
+        self.assertEqual(self.links(self.a)[self.b], proofs)
+
+    def test_both_directions_use_the_strongest_observation(self):
+        record = self.memory.record_retrieval
+        first = record("career", "1", "One", [self.c, self.b, self.a])
+        second = record("career", "2", "Two", [self.b, self.a])
+        pair = frozenset((self.a, self.b))
+        support, proofs = self.retrieval_pairs()[pair]
+        self.assertAlmostEqual(support, .49)
+        self.assertEqual(proofs, [second, first])
 
     def test_no_same_turn_self_or_cross_thread_links(self):
         for thread, ref in enumerate((self.a, self.b, self.c)):

@@ -1,7 +1,7 @@
 """Streaming Claude export import for a single local archive writer."""
 import json
 
-from .records import day, label
+from .records import Turn, day, label
 
 
 def conversations(stream):
@@ -56,6 +56,8 @@ def _snapshot(chat):
         raise ValueError("Invalid message list")
     seen = set()
     turns = []
+    visible = []
+    offset = 0
     for i, message in enumerate(messages):
         mid = label(message["uuid"])
         if mid in seen:
@@ -70,17 +72,24 @@ def _snapshot(chat):
         # Flat message text can include reasoning and tool payloads.
         body = "\n".join(b["text"] for b in blocks if b["type"] == "text")
         if body.strip():
-            turns.append(f"{speaker}: {body}")
-    if not turns:
+            text = f"{speaker}: {body}"
+            start = offset + (2 if visible else 0)
+            offset = start + len(text)
+            visible.append(text)
+            turns.append(Turn(speaker, start, offset))
+        else:
+            turns.append(Turn(speaker, offset, offset))
+    if not visible:
         return "empty"
     name = "".join(c if c.isprintable() else " " for c in chat.get("name") or "")
     title = " ".join(name.split())[:240].strip() or "Untitled conversation"
-    content = "\n\n".join(turns)
+    content = "\n\n".join(visible)
     if "\x00" in content:
         raise ValueError("Invalid transcript")
     content.encode("utf-8")
-    return dict(origin=origin, content=content, title=title, date=day(chat["updated_at"][:10]),
-                media="chat", author="claude-export", fidelity="model")
+    snapshot = dict(origin=origin, content=content, title=title, date=day(chat["updated_at"][:10]),
+                    media="chat", author="claude-export", fidelity="model")
+    return snapshot, turns
 
 
 def import_conversations(store, stream, *, private_topic=None):
@@ -105,12 +114,13 @@ def import_conversations(store, stream, *, private_topic=None):
         if isinstance(snapshot, str):
             counts[snapshot] += 1
             continue
+        snapshot, turns = snapshot
         origin = snapshot["origin"]
         if origin in existing:
             previous = store.get(existing[origin])
             same = all(getattr(previous, k) == v for k, v in snapshot.items())
             counts["unchanged" if same else "changed"] += 1
             continue
-        existing[origin] = store.ingest(**snapshot, private_topic=private_topic)
+        existing[origin] = store.ingest(**snapshot, private_topic=private_topic, turns=turns)
         counts["imported"] += 1
     return counts

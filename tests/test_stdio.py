@@ -12,7 +12,7 @@ from adenosine import SQLiteStore
 
 @unittest.skipUnless(find_spec("mcp"), "optional MCP SDK needed")
 class StdioTests(unittest.TestCase):
-    def test_three_tools_and_two_clients(self):
+    def test_tools_and_two_clients(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -24,7 +24,7 @@ class StdioTests(unittest.TestCase):
                 async with ClientSession(reader, sender) as client:
                     await client.initialize()
                     tools = await client.list_tools()
-                    self.assertEqual({t.name for t in tools.tools}, {"read", "write", "search"})
+                    self.assertEqual({t.name for t in tools.tools}, {"read", "write", "search", "fetch"})
 
                     async def call(tool, **kwargs):
                         response = await client.call_tool(tool, kwargs)
@@ -45,6 +45,10 @@ class StdioTests(unittest.TestCase):
                         found = await call("search", query="Friday", kind="passage")
                         self.assertEqual(found["direct"][0]["record"]["ref"], citation)
                         self.assertIsNone(found["suggestion"])
+                        recall = await call("fetch", query="Friday", token_budget=200)
+                        self.assertTrue(any("Friday" in h["record"]["content"] for h in recall["hits"]))
+                        self.assertIsNone(recall["fetch_id"])
+                        self.assertLessEqual(recall["tokens"], 200)
                         original = await call("read", ref=citation)
                         self.assertTrue(original["record"]["quotable"])
                         await call("write", ref="use", content="Which deadline?",
@@ -62,6 +66,7 @@ class StdioTests(unittest.TestCase):
                 asyncio.run(asyncio.wait_for(run(path, name, citation), timeout=45))
             check = SQLiteStore(path)
             try:
+                self.assertEqual(list(check.retrievals()), [])
                 self.assertEqual(check.get("L1").author, "beta")
                 self.assertEqual(next(check.uses())[1]["helpful"], [citation])
             finally:

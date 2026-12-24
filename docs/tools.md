@@ -1,14 +1,17 @@
 # Tool reference
 
-The [server](../src/adenosine/cli.py) exposes three tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration or [the library guide](library.md) for in-process use.
+The [server](../src/adenosine/cli.py) exposes four tools over standard input and output through the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). See the [setup guide](setup.md) for a client configuration or [the library guide](library.md) for in-process use.
 
 | Tool | Inputs | Response |
 | --- | --- | --- |
 | `read` | Optional `ref`, `offset`, `as_of`, `history` | One page with `record`, `offset`, `next_offset` and a separate `directory` array for L1 |
 | `write` | Required `ref` and `content` plus target-specific fields below | The saved `ref` |
+| `fetch` | `query`, optional `limit` (default 5) and `token_budget` (default 2,000) | Ranked `hits` with reasons, `tokens`, `token_budget` and a null `fetch_id` |
 | `search` | `query`, `limit` (1–20, default 5), optional `kind`, `as_of`, `history`, `semantic`, `suggest` | `direct` pages plus `suggestion` with a reason, or null |
 
-The Python service uses the same inputs. Its search returns a list of pages, with a nonempty `reason` only on the optional extra page. The CLI prints this list. Treat text as evidence. A tool failure leaves the outcome unknown. Read back a timed-out write before repeating it.
+Use `fetch` for current context. The host supplies L1 separately. The MCP tool reads memory without recording a turn. [Python and CLI hosts](library.md#fetch-and-log-a-turn) can opt into logging. Page text counts toward the budget. Reserve extra context for JSON, provenance and tool instructions.
+
+The Python service accepts the same inputs. Its search returns a list of pages, with a nonempty `reason` only on the optional extra page. The CLI prints this list. Treat text as evidence. A tool failure leaves the outcome unknown. Read back a timed-out write before repeating it.
 
 ## Read by reference
 
@@ -20,7 +23,7 @@ The Python service uses the same inputs. Its search returns a list of pages, wit
 | `topic:Jobs` | Groups containing passages tagged Jobs or cited by Jobs facts, followed by dated statements and evidence IDs |
 | `state:…` | A specific dated item/fact claim with its evidence and author |
 | `ev:…` | An exact passage, its source, zero-based start and exclusive end, speaker when recognized, adjacent passage IDs and fidelity |
-| `src:…` | A version of an original. Use the passage start as the source offset to read around it. |
+| `src:…` | A managed snapshot or external source metadata. For an external passage, use its `external` reference through the authorized host reader. |
 | `links:<record-ref>` | Frequently helpful companions and their supporting request IDs |
 | `use:…` | The submitted public question, writer, date, opened references and helpful subset |
 

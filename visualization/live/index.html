@@ -35,27 +35,48 @@
       <div class="pane on" data-pane="search">
         <form id="f-search">
           <div class="row">
-            <input name="query" aria-label="Test query" placeholder="Search the archive…" autocomplete="off" maxlength="500" required>
-            <button class="primary">Search</button>
+            <input name="query" aria-label="Test query" placeholder="Query the archive…" autocomplete="off" maxlength="500" required>
+            <button class="primary">Fetch</button>
           </div>
           <div class="row hint">
             <span id="encoder"></span>
-            <select name="kind" aria-label="Record type">
-              <option value="passage">L3 passages</option><option value="">All records</option>
-              <option value="cluster">L2 groups</option><option value="state">L2 facts</option>
-              <option value="source">L4 sources</option><option value="note">Notes</option>
+            <select name="kind" aria-label="Lookup mode">
+              <option value="fetch">Fetch L2 + L3 context</option>
+              <optgroup label="Search by record type">
+                <option value="">All records</option><option value="passage">L3 passages</option>
+                <option value="cluster">L2 groups</option><option value="state">L2 facts</option>
+                <option value="source">L4 sources</option><option value="note">Notes</option>
+              </optgroup>
             </select>
             <button type="button" id="filters" aria-expanded="false">Options</button>
           </div>
+          <div class="row" id="learning-controls">
+            <label><input type="checkbox" name="learn" aria-describedby="learning-note"> Automatic learning</label>
+            <button type="button" id="new-conversation">New conversation</button>
+          </div>
+          <p class="hint" id="learning-note"></p>
+          <p class="hint" id="conversation-status" role="status"></p>
           <div id="options" hidden>
             <div class="row">
               <label>Limit <input name="limit" type="number" min="1" max="20" value="5"></label>
-              <label>As of <input name="as_of" type="date"></label>
-              <label><input type="checkbox" name="history"> History</label>
               <label><input type="checkbox" name="semantic" checked> Semantic</label>
-              <label><input type="checkbox" name="suggest" checked> Learned suggestion</label>
             </div>
-            <p class="hint">Suggestions are available for all-record searches without a date or history.</p>
+            <fieldset id="fetch-options">
+              <div class="row">
+                <label>Token budget <input name="token_budget" type="number" min="0" value="2000" required></label>
+                <label><input type="checkbox" name="associations" checked> Associations</label>
+                <label><input type="checkbox" name="intent" checked> Intent matches</label>
+              </div>
+              <label class="row">Original prompt <input name="prompt" placeholder="Defaults to the query"></label>
+            </fieldset>
+            <fieldset id="search-options" hidden disabled>
+              <div class="row">
+                <label>As of <input name="as_of" type="date"></label>
+                <label><input type="checkbox" name="history"> History</label>
+                <label><input type="checkbox" name="suggest" checked> Learned suggestion</label>
+              </div>
+              <p class="hint">Suggestions are available for all-record searches without a date or history.</p>
+            </fieldset>
           </div>
         </form>
         <div id="hits"></div>

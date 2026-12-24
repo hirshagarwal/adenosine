@@ -253,6 +253,23 @@ class LayerTests(unittest.TestCase):
 
     @unittest.skipUnless((MODEL/"model.onnx").exists() and importlib.util.find_spec("onnxruntime"),
                          "optional MiniLM weights and libraries needed")
+    def test_exchange_embedding_includes_the_end_of_a_long_reply(self):
+        from adenosine import MiniLM
+        encoder = self.store.encoder = MiniLM(MODEL)
+        prefix = "Human: What happened?\n\nAssistant: " + "travel " * 300
+        texts = [prefix + "salary " * 100, prefix + "ferry " * 100]
+        vectors = []
+        for text in texts:
+            source = self.store.ingest(text, title="Update", date="2026-01-01",
+                                       media="chat", author="test", fidelity="model")
+            ref, = self.store.evidence(source)
+            vectors.append(self.store.db.execute(
+                "SELECT value FROM vectors WHERE ref=?", (ref,)).fetchone()[0])
+        self.assertEqual(*encoder.encode(texts))
+        self.assertNotEqual(*vectors)
+
+    @unittest.skipUnless((MODEL/"model.onnx").exists() and importlib.util.find_spec("onnxruntime"),
+                         "optional MiniLM weights and libraries needed")
     def test_real_semantics_model_swap_and_rebuild(self):
         from adenosine import MiniLM
         self.store.encoder = MiniLM(MODEL)

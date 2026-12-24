@@ -1,4 +1,4 @@
-"""The only agent operations are read, write and search."""
+"""Scoped access to local memory and its conversation evidence."""
 from dataclasses import replace
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -6,7 +6,8 @@ import json
 import re
 
 from .associations import AssociationPolicy, Associations, Cluster
-from .records import Page, Record, day, identifier, label, page, strings, today
+from .records import (ExternalExpansion, ExternalUnit, FetchResult, Page, Record,
+                      day, identifier, label, page, strings, today)
 from .stores import SQLiteStore, metadata
 
 
@@ -16,6 +17,17 @@ def estimate_tokens(text: str) -> int:
 
 def _terms(text):
     return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _keywords(text):
+    terms = _terms(text)
+    stop = {"a", "an", "and", "the", "is", "are", "my", "i", "was", "do", "did",
+            "where", "what", "when", "which", "of", "in", "to", "at", "for", "can"}
+    return terms - stop or terms
+
+
+def _timestamp(when):
+    return when + "T" + datetime.now(timezone.utc).timetz().isoformat(timespec="microseconds")
 
 
 def _excerpt(record, terms):
@@ -28,12 +40,23 @@ def _excerpt(record, terms):
     return page(record, best, 320)
 
 
+def _search_page(record, terms):
+    if not record.turns:
+        return _excerpt(record, terms)
+    size = 4000
+    if len(record.content) <= size:
+        return page(record)
+    match = _excerpt(record, terms)
+    start = max(0, min(match.offset - 320, len(record.content) - size))
+    return replace(page(record, start, size), opening=record.content[:min(start, 320)])
+
+
 class Memory:
     """The host, never the tool caller, selects privacy scope and note authority."""
 
     def __init__(self, store: SQLiteStore, *, private_topic=None, approved_note=None,
                  count_tokens=estimate_tokens, author="local-agent", clock=today,
-                 association_policy=AssociationPolicy()):
+                 association_policy=AssociationPolicy(), external_adapters=None):
         self._store = store
         self._topic = label(private_topic) if private_topic is not None else None
         self._approved = approved_note
@@ -41,6 +64,7 @@ class Memory:
         self._author = label(author)
         self._clock = clock
         self._policy = association_policy
+        self._adapters = dict(external_adapters or {})
 
     def _get(self, ref):
         r = self._store.get(ref)
@@ -61,8 +85,8 @@ class Memory:
             flags.append("stale")
         if record.kind == "context":
             for ref in record.evidence:
-                target = self._get(ref)
-                if target.kind == "state" and set(self._flags(target, until).flags) & {"conflict", "stale", "disputed"}:
+                target = self._store.get(ref)
+                if target and target.kind == "state" and set(self._flags(target, until).flags) & {"conflict", "stale", "disputed"}:
                     flags.append("stale")
                     break
         if record.kind == "state" and record.evidence:
@@ -202,6 +226,77 @@ class Memory:
             record = self._flags(record, until)
         return page(record, offset)
 
+    def expand(self, exchange_id, before=2, after=2, *, fetch_id=None) -> list[Page]:
+        """Read the anchor and adjacent exchanges from the same source revision."""
+        if any(type(count) is not int or count < 0 for count in (before, after)):
+            raise ValueError("Expected nonnegative exchange counts")
+        anchor = self._get(label(exchange_id, 256))
+        if anchor.kind != "passage" or not anchor.turns or not anchor.source:
+            raise ValueError("Expected a conversation exchange ID")
+        if anchor.external:
+            records = self._external_window(anchor, before, after)
+        else:
+            records = self._managed_window(anchor, before, after)
+        pages = [page(self._flags(record, "9999-12-31")) for record in records]
+        if fetch_id is not None and not self._topic:
+            now = day(self._clock())
+            if any(not self._store.is_current(r.ref, now) for r in records):
+                raise ValueError("Cannot record a historical expansion")
+            self._store._remember_expansion(label(fetch_id, 256), dict(
+                anchor=anchor.ref, before=before, after=after, timestamp=_timestamp(now),
+                refs=[r.ref for r in records], tokens=sum(self._count(p.record.content) for p in pages)))
+        return pages
+
+    def _managed_window(self, anchor, before, after):
+        seen = {anchor.ref}
+
+        def walk(direction, count):
+            current = anchor
+            for _ in range(count):
+                ref = getattr(current, direction)
+                if not ref or ref in seen:
+                    break
+                current = self._store.get(ref)
+                if (current is None or current.kind != "passage" or not current.turns
+                        or current.source != anchor.source or current.private_topic != anchor.private_topic):
+                    break
+                seen.add(ref)
+                yield current
+
+        previous = list(walk("previous", before))
+        return [*reversed(previous), anchor, *walk("following", after)]
+
+    def _external_window(self, anchor, before, after):
+        pointer = anchor.external
+        source = pointer.source
+        adapter = self._adapters.get((source.provider, source.source_type))
+        if adapter is None:
+            raise ValueError("No authorized reader for this external source")
+        window = adapter.expand(pointer, private_topic=anchor.private_topic,
+                                before=before, after=after)
+        if (not isinstance(window, ExternalExpansion) or window.reference != pointer
+                or window.private_topic != anchor.private_topic):
+            raise ValueError("External revision or scope mismatch")
+
+        # Reload after host I/O. Only return the exact indexed window, in order.
+        refs = self._store.evidence(anchor.source)
+        if anchor.ref not in refs:
+            raise ValueError("External exchange changed during expansion")
+        index = refs.index(anchor.ref)
+        expected = refs[max(0, index - before):index + after + 1]
+        if len(window.units) != len(expected):
+            raise ValueError("Incomplete external window")
+        records = []
+        for ref, unit in zip(expected, window.units, strict=True):
+            record = self._get(ref)
+            if (not isinstance(unit, ExternalUnit) or record.source != anchor.source
+                    or record.private_topic != anchor.private_topic or not record.turns
+                    or record.external != replace(pointer, key=unit.key, locator=unit.locator)
+                    or record.content != unit.content or record.turns != unit.turns):
+                raise ValueError("External exchange differs from the index")
+            records.append(record)
+        return records
+
     def record_retrieval(self, conversation_id, turn_id, prompt, direct):
         """Host-only capture of one turn's direct public L3 hits, before expansion."""
         if self._topic:
@@ -214,7 +309,7 @@ class Memory:
         for ref in direct:
             if self._get(ref).kind != "passage" or not self._store.is_current(ref, when):
                 raise ValueError("Expected current public passages")
-        timestamp = when + "T" + datetime.now(timezone.utc).timetz().isoformat(timespec="microseconds")
+        timestamp = _timestamp(when)
         return self._store._remember_retrieval(conversation_id, turn_id, timestamp, prompt, direct)
 
     def _record_use(self, content, looked_up, helpful):
@@ -266,6 +361,8 @@ class Memory:
                 raise PermissionError("An uncited line needs explicit approval")
             for key in evidence:
                 passage = self._get(key)
+                if passage.kind == "source" and passage.external:
+                    raise ValueError("Cite the indexed passage instead of external source metadata")
                 if passage.kind not in ("passage", "source", "summary"):
                     raise ValueError("Cite an original or passage")
                 if passage.date and passage.date > when:
@@ -309,7 +406,7 @@ class Memory:
         if not options:
             return None
         _, key, record = max(options, key=lambda option: option[0])
-        return replace(_excerpt(record, terms),
+        return replace(_search_page(record, terms),
                        reason=f"Marked helpful for a similar request on {self.read(key).record.date} [{key}]")
 
     def _cluster_search(self, query, terms, limit, as_of):
@@ -360,10 +457,7 @@ class Memory:
             raise ValueError("Unknown record type")
         query = label(query, 500)
         until = day(as_of) if as_of else "9999-12-31"
-        terms = _terms(query)
-        stop = {"a", "an", "and", "the", "is", "are", "my", "i", "was", "do", "did",
-                "where", "what", "when", "which", "of", "in", "to", "at", "for", "can"}
-        terms = terms - stop or terms
+        terms = _keywords(query)
         if len(terms) > 50:
             raise ValueError("Shorten query to 50 terms")
         if kind == "cluster" or (kind is None and query.startswith("cluster:")):
@@ -371,19 +465,12 @@ class Memory:
         # Stable IDs resolve directly, including intentionally historical references.
         exact = self._store.get(query)
         if (exact and exact.kind != "context" and exact.private_topic in (None, self._topic)
+                and not (exact.kind == "note" and self._store.has_retired_evidence(exact.ref))
                 and (not kind or kind == exact.kind) and (exact.date or "") <= until):
-            result = [_excerpt(self._flags(exact, until), terms)]
+            result = [_search_page(self._flags(exact, until), terms)]
             capture(result)
             return result
-        scores = self._store.candidates(query, terms, self._topic, until, history, kind, semantic)
-        ranking = []
-        for ref, (lexical, similarity) in scores.items():
-            record = self._get(ref)
-            hit = _excerpt(record, terms)
-            parts = self._score_parts(query, terms, record, hit, lexical, similarity)
-            ranking.append((sum(parts.values()), record.date or "", ref, hit))
-        ranking.sort(key=lambda hit: hit[2])
-        ranking.sort(key=lambda hit: hit[:2], reverse=True)
+        ranking = self._rank(query, terms, until, history, kind, semantic)
         result = [replace(hit, record=self._flags(hit.record, until))
                   for _, _, _, hit in ranking[:limit]]
         capture(result)
@@ -392,3 +479,174 @@ class Memory:
             if extra:
                 result.append(extra)
         return result
+
+    def _rank(self, query, terms, until, history, kind, semantic, *, fetch=False):
+        scores = self._store.candidates(query, terms, self._topic, until, history, kind, semantic)
+        ranking = []
+        for ref, (lexical, similarity) in scores.items():
+            record = self._get(ref)
+            # Don't teach a link solely because a source was captured in the
+            # month named alongside a subject. Pure date searches still work.
+            if fetch and record.date and not similarity:
+                matched = terms & _terms(metadata(record))
+                if (matched and matched != terms
+                        and not matched.intersection(_terms(metadata(replace(record, date=None))))
+                        and not terms.intersection(_terms(record.content))):
+                    continue
+            hit = _search_page(record, terms)
+            parts = self._score_parts(query, terms, record, hit, lexical, similarity)
+            ranking.append((sum(parts.values()), record.date or "", ref, hit))
+        ranking.sort(key=lambda hit: hit[2])
+        ranking.sort(key=lambda hit: hit[:2], reverse=True)
+        return ranking
+
+    def fetch(self, query, limit=5, *, token_budget=2000, semantic=True, associations=True,
+              intent=True, conversation_id=None, turn_id=None, prompt=None, fetch_id=None) -> FetchResult:
+        """Fetch current L2/L3 context. Both host IDs opt public requests into logging."""
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("Expected a limit from 1 to 20")
+        if type(token_budget) is not int or token_budget < 0:
+            raise ValueError("Expected a nonnegative token budget")
+        if (conversation_id is None) != (turn_id is None) or (fetch_id is not None and turn_id is None):
+            raise ValueError("Capture requires both conversation_id and turn_id")
+        turn = None
+        if conversation_id is not None:
+            turn = label(conversation_id, 256), label(turn_id, 256)
+        original = query if prompt is None else prompt
+        if not isinstance(original, str) or not original.strip():
+            raise ValueError("Expected the original prompt")
+        query = label(query, 500)
+        terms = _keywords(query)
+        if len(terms) > 50:
+            raise ValueError("Shorten query to 50 terms")
+        now = day(self._clock())
+        event = dict(prompt=original, query=query, timestamp=_timestamp(now), token_budget=token_budget,
+                     options=dict(semantic=semantic, associations=associations, intent=intent),
+                     limit=limit, direct=[], states=[], associations=[], intent=[], delivered=[], expansions=[])
+        exact = self._store.get(query)
+        if exact and (exact.kind not in ("passage", "state", "summary")
+                      or exact.private_topic not in (None, self._topic)
+                      or not self._store.is_current(query, now)):
+            exact = None
+        # Independently rank each layer so a common L3 term cannot crowd L2
+        # out of the candidate pool. Only direct L3 matches become observations.
+        for kind in ("passage", ("state", "summary")):
+            direct = kind == "passage"
+            lane = event["direct" if direct else "states"]
+            if exact:
+                ranking = [(3., exact.date, query, page(exact))] if direct == (exact.kind == "passage") else []
+            else:
+                ranking = self._rank(query, terms, now, False, kind, semantic, fetch=True)
+            for score, _, ref, hit in ranking:
+                if not direct:
+                    record = hit.record
+                    evidence = record.evidence or ((record.source,) if record.source else ())
+                    if not evidence or any(not self._store.is_current(e, now)
+                                           or self._get(e).private_topic != record.private_topic
+                                           for e in evidence):
+                        continue
+                    flags = self._flags(record, now).flags
+                    if "disputed" in flags:
+                        continue
+                    # Neutralize search's original/verbatim bias for grounded
+                    # syntheses. A conflict never earns a synthesis preference.
+                    if "conflict" not in flags and not exact:
+                        score += .16 if record.kind == "state" else .24
+                lane.append(dict(ref=ref, score=score, reason="direct" if direct else "state"))
+                if len(lane) >= limit:
+                    break
+        if associations and not self._topic and event["direct"]:
+            graph = Associations(self._store, now, self._policy, exclude_turn=turn)
+            for seed in event["direct"][:3]:
+                for rank, (ref, proofs) in enumerate(graph.related(seed["ref"])):
+                    if self._get(ref).kind == "passage":
+                        event["associations"].append(dict(
+                            ref=ref, score=seed["score"] * .8 / (1 + .1 * rank),
+                            reason="association via " + seed["ref"], via=seed["ref"], proofs=proofs))
+        if intent and not self._topic and not exact:
+            event["intent"] = self._intent(terms, original, now, turn)
+        hits, tokens = self._pack(event, terms, now)
+        key = None
+        if turn and not self._topic:
+            key = identifier("fetch") if fetch_id is None else label(fetch_id, 256)
+            event.update(conversation_id=turn[0], turn_id=turn[1], tokens=tokens)
+            self._store._remember_fetch(key, event)
+        return FetchResult(tuple(hits), tokens, token_budget, key)
+
+    def _intent(self, terms, original, now, turn):
+        prompts = (terms, _keywords(original))
+        matches = []
+        for key, prior in self._store.retrievals(until=now, recent=True):
+            if (prior["conversation_id"], prior["turn_id"]) == turn:
+                continue
+            words = _keywords(prior["prompt"])
+            overlap = max(len(words & p) / max(1, len(words | p)) for p in prompts)
+            score = overlap * self._policy.weight(prior["timestamp"][:10], now)
+            if score >= .5:
+                for rank, ref in enumerate(prior["direct"][:3]):
+                    if self._store.is_current(ref, now):
+                        matches.append(dict(ref=ref, score=score / (1 + .2 * rank), via=key,
+                                            reason="intent via " + key))
+        return sorted(matches, key=lambda m: m["score"], reverse=True)[:20]
+
+    def _pack(self, event, terms, now):
+        # Stable ties prefer current syntheses, then linked evidence, then
+        # direct matches. Never sum votes from overlapping retrieval paths.
+        candidates = event["states"] + event["associations"] + event["direct"] + event["intent"]
+        seen, texts = set(), set()
+        selected = []
+        ranked = sorted(candidates, key=lambda m: m["score"], reverse=True)
+        direct = {hit["ref"] for hit in event["direct"]}
+        # Three long exchanges can exhaust the default budget. Keep one strong
+        # new neighbor in that window when direct matches would fill it.
+        if len(direct) >= 3 and all(c["reason"] == "direct" for c in ranked[:3]):
+            threshold = .6 * event["direct"][0]["score"]
+            for i, candidate in enumerate(ranked[3:], 3):
+                if candidate["score"] < threshold or candidate["reason"] == "state":
+                    break
+                if candidate["ref"] not in direct and "proofs" in candidate:
+                    ranked.insert(2, ranked.pop(i))
+                    break
+        for candidate in ranked:
+            if candidate["ref"] in seen:
+                continue
+            record = self._get(candidate["ref"])
+            text = record.content.strip().casefold()
+            if text in texts:
+                continue
+            selected.append((candidate, record))
+            texts.add(text)
+            seen.add(record.ref)
+            if candidate["reason"] == "state":
+                seen.update(record.evidence)
+            if len(selected) == event["limit"]:
+                break
+
+        hits, total = [], 0
+        for i, (candidate, record) in enumerate(selected):
+            # Reserve room for up to three results. Redistribute unused space.
+            remaining = event["token_budget"] - total
+            if not remaining:
+                break
+            allowance = max(1, remaining // max(1, min(3, len(selected)) - i))
+            hit = _search_page(self._flags(record, now), terms)
+            if self._count(hit.record.content) > allowance:
+                start = _excerpt(record, terms).offset
+                low, high = 0, min(len(record.content) - start, len(hit.record.content))
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if self._count(record.content[start:start + middle]) <= allowance:
+                        low = middle
+                    else:
+                        high = middle - 1
+                if not low:
+                    continue
+                hit = page(self._flags(record, now), start, low)
+            hit = replace(hit, opening="", reason=candidate["reason"])
+            tokens = self._count(hit.record.content)
+            total += tokens
+            hits.append(hit)
+            event["delivered"].append(dict(candidate, kind=record.kind, source=record.source,
+                                           evidence=record.evidence, tokens=tokens, offset=hit.offset,
+                                           next_offset=hit.next_offset, length=len(hit.record.content)))
+        return hits, total

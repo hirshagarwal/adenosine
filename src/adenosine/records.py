@@ -37,6 +37,88 @@ def state_identity(private_topic, topic, item, fact):
 
 
 @dataclass(frozen=True)
+class Turn:
+    """A labeled message span in the L4 source, in Unicode code points."""
+    speaker: str
+    start: int
+    end: int
+
+    def __post_init__(self):
+        if (self.speaker not in ("Human", "Assistant") or type(self.start) is not int
+                or type(self.end) is not int or not 0 <= self.start <= self.end):
+            raise ValueError("Invalid conversation turn")
+
+
+def _external_label(value, maximum):
+    if label(value, maximum) != value:
+        raise ValueError("External identifiers cannot have surrounding whitespace")
+    value.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ExternalSource:
+    provider: str
+    source_type: str
+    source_id: str
+
+    def __post_init__(self):
+        _external_label(self.provider, 120)
+        _external_label(self.source_type, 120)
+        _external_label(self.source_id, 1024)
+
+
+@dataclass(frozen=True)
+class ExternalReference:
+    source: ExternalSource
+    revision: str
+    key: str | None = None
+    locator: str | None = None
+
+    def __post_init__(self):
+        if isinstance(self.source, dict):
+            object.__setattr__(self, "source", ExternalSource(**self.source))
+        if not isinstance(self.source, ExternalSource):
+            raise TypeError("Expected an external source")
+        _external_label(self.revision, 1024)
+        if (self.key is None) != (self.locator is None):
+            raise ValueError("A unit reference needs a key and locator")
+        if self.key is not None:
+            _external_label(self.key, 1024)
+            _external_label(self.locator, 4096)
+
+
+@dataclass(frozen=True)
+class ExternalUnit:
+    """Searchable text with a stable key and a host-defined revision-specific locator."""
+    key: str
+    locator: str
+    content: str
+    turns: tuple[Turn, ...] = ()
+
+    def __post_init__(self):
+        _external_label(self.key, 1024)
+        _external_label(self.locator, 4096)
+        if not isinstance(self.content, str) or not self.content.strip() or "\x00" in self.content:
+            raise ValueError("An external unit needs text without null characters")
+        self.content.encode("utf-8")
+        turns = tuple(self.turns)
+        end = 0
+        for turn in turns:
+            if not isinstance(turn, Turn) or not end <= turn.start <= turn.end <= len(self.content):
+                raise ValueError("Expected ordered turns relative to the external unit")
+            end = turn.end
+        object.__setattr__(self, "turns", turns)
+
+
+@dataclass(frozen=True)
+class ExternalExpansion:
+    """The adapter's revision and scope attestation and its ordered L4 exchanges."""
+    reference: ExternalReference
+    private_topic: str | None
+    units: tuple[ExternalUnit, ...]
+
+
+@dataclass(frozen=True)
 class Record:
     ref: str
     content: str
@@ -62,6 +144,8 @@ class Record:
     evidence: tuple[str, ...] = ()
     # These flags are computed on read, never accepted as proof.
     flags: tuple[str, ...] = ()
+    turns: tuple[Turn, ...] = ()
+    external: ExternalReference | None = None
 
     def __post_init__(self):
         label(self.ref, 256)
@@ -75,10 +159,21 @@ class Record:
             raise ValueError("Expected text without null characters")
         for key in ("people", "topics", "evidence", "flags"):
             object.__setattr__(self, key, tuple(getattr(self, key)))
+        object.__setattr__(self, "turns", tuple(
+            turn if isinstance(turn, Turn) else Turn(**turn) for turn in self.turns))
+        if isinstance(self.external, dict):
+            object.__setattr__(self, "external", ExternalReference(**self.external))
+        if self.external is not None and (
+                not isinstance(self.external, ExternalReference)
+                or self.kind not in ("source", "passage")
+                or (self.external.key is None) != (self.kind == "source")
+                or (self.kind == "source" and self.content)):
+            raise ValueError("Invalid external record")
 
     @property
     def quotable(self):
-        return self.kind in ("source", "passage") and self.fidelity == "verbatim"
+        return (self.kind in ("source", "passage") and self.fidelity == "verbatim"
+                and not (self.kind == "source" and self.external is not None))
 
     @property
     def identity(self):
@@ -97,12 +192,15 @@ class Page:
     reason: str = ""  # populated only for the extra, learned suggestion
 
     directory: tuple[str, ...] = ()
+    opening: str = ""
 
     def public(self):
         result = asdict(self)
         result["record"] = {k: v for k, v in result["record"].items()
                             if k in ("ref", "kind", "content") or v not in (None, "", (), [])}
         result["record"]["quotable"] = self.record.quotable
+        if not self.opening:
+            del result["opening"]
         return result
 
 
@@ -140,11 +238,74 @@ def cuts(text, size=1000):
             start = stop
 
 
-def passages(source):
-    spans = list(cuts(source.content))
+_CHAT_LINE = re.compile(
+    r"^(?:(Human|Assistant):(?=[ \t\r\n]|$)| {0,3}(`{3,}|~{3,})([^\n]*))", re.I | re.M)
+
+
+def _transcript_turns(text):
+    """Infer roles in a plain labeled chat, skipping fenced examples."""
+    starts = []
+    active_fence = ""
+    for match in _CHAT_LINE.finditer(text):
+        speaker, fence, trailer = match.groups()
+        if fence:
+            if not active_fence:
+                active_fence = fence
+            elif fence.startswith(active_fence) and not trailer.strip():
+                active_fence = ""
+        elif not active_fence:
+            starts.append((match.start(), speaker.capitalize()))
+    if not starts or text[:starts[0][0]].strip():
+        return ()
+    ends = [start for start, _ in starts[1:]] + [len(text)]
+    return tuple(Turn(speaker, start, start + len(text[start:end].rstrip("\r\n")))
+                 for (start, speaker), end in zip(starts, ends))
+
+
+def _exchange_spans(text, turns):
+    groups = []
+    group = []
+    end = 0
+    for turn in turns:
+        if not isinstance(turn, Turn) or not end <= turn.start <= turn.end <= len(text):
+            raise ValueError("Expected ordered turn spans within the source")
+        end = turn.end
+        if turn.speaker == "Human" and group:
+            groups.append(tuple(group))
+            group = []
+        # A message with no visible text can still delimit two exchanges.
+        if turn.start < turn.end:
+            group.append(turn)
+    if group:
+        groups.append(tuple(group))
+    starts = [0] + [group[0].start for group in groups[1:]]
+    for start, end, group in zip(starts, starts[1:] + [len(text)], groups):
+        speaker = group[0].speaker if all(turn.speaker == group[0].speaker for turn in group) else ""
+        yield start, end, speaker, group
+
+
+def passages(source, *, turns=None):
+    if turns is None and source.media.casefold() in ("chat", "transcript"):
+        turns = _transcript_turns(source.content)
+    spans = list(_exchange_spans(source.content, turns)) if turns else []
+    if not spans:
+        spans = [(start, end, speaker, ()) for start, end, speaker in cuts(source.content)]
     refs = [f"ev:{source.ref[4:]}:{i}" for i in range(len(spans))]
-    for i, (start, end, speaker) in enumerate(spans):
+    for i, (start, end, speaker, messages) in enumerate(spans):
         yield replace(source, ref=refs[i], content=source.content[start:end], kind="passage",
-                      source=source.ref, replaces=None, start=start, end=end, speaker=speaker,
+                      source=source.ref, replaces=None, start=start, end=end, speaker=speaker, turns=messages,
                       previous=refs[i-1] if i else None,
                       following=refs[i+1] if i+1 < len(refs) else None)
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Budgeted L2/L3 context. A fetch ID is returned only for captured requests."""
+    hits: tuple[Page, ...]
+    tokens: int
+    token_budget: int
+    fetch_id: str | None = None
+
+    def public(self):
+        return dict(hits=[hit.public() for hit in self.hits], tokens=self.tokens,
+                    token_budget=self.token_budget, fetch_id=self.fetch_id)
