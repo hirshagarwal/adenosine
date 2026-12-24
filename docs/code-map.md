@@ -1,6 +1,6 @@
 # Adenosine developer map
 
-[Core](#srcadenosine) · [Benchmarks](#benchmarks) · [Tests](#tests) · [Replay](#visualization)
+[Core](#srcadenosine) · [Benchmarks](#benchmarks) · [Tests](#tests) · [Live inspector](#visualization)
 
 Use Find for a function name. Each definition links to its source line in this working tree. This is a snapshot of named functions and methods, including nested Python functions and named JavaScript helpers. Anonymous callbacks stay with their enclosing file.
 
@@ -12,8 +12,10 @@ flowchart TD
     L["Lighthouse · ingest_transcript"] --> I
     I --> R["records.py · passages"]
     R --> S["SQLiteStore · stores.py"]
-    S -->|pending L3| C["consolidation.py · host-supplied LLM"]
-    C -->|evidence-backed L2| M
+    S -->|L3 passages and helpful uses| G["associations.py · weighted links"]
+    G -->|L2 clusters| M
+    S -.->|pending L3| C["consolidation.py · optional LLM"]
+    C -.->|dated facts| M
     M -->|get, states, put, remember, candidates| S
     S <--> D[("SQLite · memory + usage + consolidated")]
     S <--> X["Derived catalog, links, FTS5 and vectors"]
@@ -23,7 +25,7 @@ flowchart TD
 ## Follow one conversation
 
 1. **Import** — A trusted host calls `store.ingest`. The full transcript becomes an immutable L4 source. `passages` creates L3 evidence with exact offsets and neighbor IDs. An edit creates another source linked by `replaces`.
-2. **Record a fact** — Call `consolidate(store, complete)` to extract facts from pending passages or cite one directly in `Memory.write("state", ...)`. L2 groups facts by scope, topic, item and fact. A newer date supersedes an older value. Same-day alternatives can conflict. Import alone does not synthesize facts.
+2. **Build L2** — Mark passages that helped together on completed requests. Repeated co-use builds groups in `read("L2")`. For an additional dated statement, cite a passage in `Memory.write("state", ...)` or run optional extraction. A newer date supersedes an older value of the same fact. Same-day alternatives can conflict.
 3. **Resume** — `Memory.write("L1", ...)` replaces the shared focus. `Memory.read()` assembles the focus and topic directory within a budget. Follow a topic to its facts and open evidence IDs to inspect the original words. These levels are record types and views in one archive.
 4. **Search** — A visible exact ID can return immediately. Otherwise `candidates` filters by scope, date, kind and version, merging up to 100 FTS5 hits with up to 40 optional vector hits. `Memory.search` scores excerpts by term coverage, lexical rank, similarity, phrase match, kind and quotation eligibility. Ties favor newer dates, then ascending IDs.
 5. **Learn** — A client explicitly writes a `use` event with looked-up and helpful references. Repeated helpful pairings feed `links:` views. An unrestricted search can append one explained suggestion after direct results.
@@ -32,30 +34,50 @@ flowchart TD
 
 | Symptom or goal | First place to inspect | Verify with |
 |---|---|---|
+| Groups appear too easily or fade too quickly | `AssociationPolicy` and `Associations.clusters` | test_associations and [the example](../examples/associations.py) |
 | A relevant passage never enters the pool | `records.cuts`, `SQLiteStore._index` and `candidates` | test_layers and benchmark retrieval |
 | The right passage ranks too low | `_excerpt` and the score in `Memory.search` | Compare the same cases in keyword and hybrid modes |
 | Context is too long or stale | `_context`, `_flags`, `states` and `is_current` | test_memory and test_layers |
 | Change what an agent can do | `Memory.write` and the wrappers in `make_server`. The host sets scope and approval. | test_memory and test_stdio |
-| Change how results look | `app.js` for playback, `field.js` for drawing | Replay the same saved query |
+| See what a query calls, how it ranks and what feedback changes | `visualization/live.py` (tracing, diff) and `live/app.js` (views) | test_live_inspector, then run the inspector |
 
 Run `uv run python -m unittest -v` from the repository root. For a retrieval baseline use `uv run python -m benchmarks --mode keyword`. Use `--mode both` with local model weights.
 
 ## Supporting files
 
 - **Packaging** — `pyproject.toml` defines the package, extras and CLI entry point. `uv.lock` locks dependencies. `requirements.txt` supplies pip pins. The two `scripts/setup_model` scripts download model files for PowerShell and Unix shells.
-- **Evaluation** — `benchmarks/fixtures/examples.jsonl` contains labeled examples. The intended replay path is corpus → temporary archive → recorded searches → `visualization/.local/snapshot.js` → `index.html` or bundled `replay.html`. The browser plays recorded data. The current working tree includes a local `build.py` and modified `index.html`.
-- **Presentation** — `visualization/styles.css` controls layout. Its assets folder contains the mark, font and license. `logo/Adenosine logo.html` is a separate brand asset. The visualization ignore file keeps generated output local.
-- **Reference** — The root README introduces the project. [Architecture](architecture.md) describes invariants, [library](library.md) covers embedding, [tools](tools.md) covers permissions, [setup](setup.md) covers installation and [evaluation](evaluation.md) explains metrics. The visualization and local READMEs cover the demo and private workspace. Git attributes and ignore rules control repository handling. Local archives, personal corpora, dependencies and generated builds are outside this index.
+- **Evaluation** — `benchmarks/fixtures/examples.jsonl` contains labeled examples. To watch retrieval live, run `visualization/live.py` with the seeded data or `--corpus` and a JSONL file in the same format.
+- **Presentation** — `visualization/live/` holds the inspector page, script and styles. `logo/Adenosine logo.html` is a separate brand asset. The visualization ignore file keeps old replay output local.
+- **Reference** — The root README introduces the project. [Architecture](architecture.md) describes invariants, [library](library.md) covers embedding, [tools](tools.md) covers permissions, [setup](setup.md) covers installation and [evaluation](evaluation.md) explains metrics. The visualization and local READMEs cover the live inspector and private workspace. Git attributes and ignore rules control repository handling. Local archives, personal corpora, dependencies and generated builds are outside this index.
 
 ## src/adenosine
 
 ### [__init__.py](../src/adenosine/__init__.py)
 
-Exports Memory, stores, MiniLM, Page, Record and estimate_tokens.
+Exports Memory, stores, MiniLM, Page, Record, AssociationPolicy, Cluster and estimate_tokens.
 
 ### [__main__.py](../src/adenosine/__main__.py)
 
 Runs cli.main for python -m.
+
+### [associations.py](../src/adenosine/associations.py)
+
+Derives public L2 groups from L3 evidence and helpful use records. Run [the example](../examples/associations.py) to watch promotion and decay.
+
+| Definition | What it does |
+|---|---|
+| [`AssociationPolicy.__post_init__`](../src/adenosine/associations.py#L17) | Validate support and half-life settings |
+| [`AssociationPolicy.weight`](../src/adenosine/associations.py#L23) | Decay each supporting event by age |
+| [`Cluster.members`](../src/adenosine/associations.py#L37) | List the L3 references |
+| [`Cluster.ref`](../src/adenosine/associations.py#L41) | Derive a repeatable ID from the membership |
+| [`Cluster.topics`](../src/adenosine/associations.py#L47) | Collect passage topics |
+| [`Cluster.title`](../src/adenosine/associations.py#L51) | Label a group with existing topics or source titles |
+| [`Cluster.summary`](../src/adenosine/associations.py#L55) | Format one directory entry |
+| [`Cluster.record`](../src/adenosine/associations.py#L59) | Assemble a readable group with evidence and use IDs |
+| [`Associations.__init__`](../src/adenosine/associations.py#L69) | Load dated feedback and calculate weights |
+| [`Associations._pairs`](../src/adenosine/associations.py#L77) | Keep directly reinforced pairs reaching the support threshold |
+| [`Associations.related`](../src/adenosine/associations.py#L91) | Rank direct neighbors and include supporting request IDs |
+| [`Associations.clusters`](../src/adenosine/associations.py#L100) | Find connected public passage groups and rank them by distinct weighted uses |
 
 ### [cli.py](../src/adenosine/cli.py)
 
@@ -66,12 +88,12 @@ Command dispatcher and MCP tool definitions. The three nested tools share an age
 | [`make_server`](../src/adenosine/cli.py#L10) | Build the MCP server around one host-configured Memory instance |
 | [`make_server.read`](../src/adenosine/cli.py#L25) | Forward a page request and return the public fields |
 | [`make_server.write`](../src/adenosine/cli.py#L31) | Forward an edit under the session’s permissions |
-| [`make_server.search`](../src/adenosine/cli.py#L44) | Convert ranked pages into tool results |
-| [`parser`](../src/adenosine/cli.py#L57) | Define command options and defaults |
-| [`demo`](../src/adenosine/cli.py#L104) | Import a conversation and demonstrate recall across two agents |
-| [`run`](../src/adenosine/cli.py#L121) | Dispatch agent operations and trusted archive commands |
-| [`main`](../src/adenosine/cli.py#L162) | Parse arguments and handle command errors |
-| [`_execute`](../src/adenosine/cli.py#L170) | Choose the encoder and store and run the command |
+| [`make_server.search`](../src/adenosine/cli.py#L45) | Convert ranked pages into tool results |
+| [`parser`](../src/adenosine/cli.py#L58) | Define command options and defaults |
+| [`demo`](../src/adenosine/cli.py#L105) | Import a conversation and demonstrate recall across two agents |
+| [`run`](../src/adenosine/cli.py#L122) | Dispatch agent operations and trusted archive commands |
+| [`main`](../src/adenosine/cli.py#L163) | Parse arguments and handle command errors |
+| [`_execute`](../src/adenosine/cli.py#L171) | Choose the encoder and store and run the command |
 
 ### [consolidation.py](../src/adenosine/consolidation.py)
 
@@ -104,18 +126,21 @@ Agent behavior and final ranking. Memory owns the rules for a session.
 | [`_terms`](../src/adenosine/memory.py#L16) | Extract normalized terms for overlap scoring |
 | [`_excerpt`](../src/adenosine/memory.py#L20) | Choose a bounded window around matching terms |
 | [`Memory.__init__`](../src/adenosine/memory.py#L33) | Bind the store, identity, scope, note approval, clock and budget settings |
-| [`Memory._get`](../src/adenosine/memory.py#L42) | Resolve a reference under the session’s visibility rules |
-| [`Memory._flags`](../src/adenosine/memory.py#L48) | Annotate outdated records, disputed evidence and conflicting facts |
-| [`Memory._weight`](../src/adenosine/memory.py#L76) | Halve the contribution of feedback every 90 days |
-| [`Memory._related`](../src/adenosine/memory.py#L80) | Accumulate repeated helpful co-use and retain supporting request IDs |
-| [`Memory._line`](../src/adenosine/memory.py#L94) | Format a state entry and its references for display |
-| [`Memory._context`](../src/adenosine/memory.py#L103) | Combine shared focus with a budgeted topic directory |
-| [`Memory._topic_view`](../src/adenosine/memory.py#L135) | Select dated states for a topic and group long lists by item |
-| [`Memory.read`](../src/adenosine/memory.py#L151) | Dispatch L1, topic, use, links or exact ID and return a page |
-| [`Memory._record_use`](../src/adenosine/memory.py#L180) | Validate explicit feedback and persist the request with its references |
-| [`Memory.write`](../src/adenosine/memory.py#L195) | Route use, focus, state or approved note writes and enforce evidence rules |
-| [`Memory._suggest`](../src/adenosine/memory.py#L248) | Compare request terms with prior questions and choose one eligible helpful record |
-| [`Memory.search`](../src/adenosine/memory.py#L270) | Resolve an exact ID or rerank candidates, flag hits and optionally append a suggestion |
+| [`Memory._get`](../src/adenosine/memory.py#L44) | Resolve a reference under the session’s visibility rules |
+| [`Memory._flags`](../src/adenosine/memory.py#L50) | Annotate outdated records, disputed evidence and conflicting facts |
+| [`Memory._associations`](../src/adenosine/memory.py#L77) | Build an association snapshot for the chosen date |
+| [`Memory.clusters`](../src/adenosine/memory.py#L80) | Inspect ranked L2 groups in Python |
+| [`Memory._layer_two`](../src/adenosine/memory.py#L84) | Assemble the L2 directory of groups and topic entries |
+| [`Memory._line`](../src/adenosine/memory.py#L95) | Format a state entry and its references for display |
+| [`Memory._context`](../src/adenosine/memory.py#L104) | Fit shared focus, groups and topics into one budget |
+| [`Memory._topic_lines`](../src/adenosine/memory.py#L128) | Select public topic lines and recent feedback hints |
+| [`Memory._topic_view`](../src/adenosine/memory.py#L149) | Select dated states for a topic and group long lists by item |
+| [`Memory.read`](../src/adenosine/memory.py#L168) | Open L1, L2, a cluster, topic, use, links or exact ID and return a page |
+| [`Memory._cluster_search`](../src/adenosine/memory.py#L299) | Match queries against cluster members and their metadata |
+| [`Memory._record_use`](../src/adenosine/memory.py#L204) | Validate explicit feedback and persist the request with its references |
+| [`Memory.write`](../src/adenosine/memory.py#L221) | Route use, focus, state or approved note writes and enforce evidence rules |
+| [`Memory._suggest`](../src/adenosine/memory.py#L276) | Compare request terms with prior questions and choose one eligible helpful record |
+| [`Memory.search`](../src/adenosine/memory.py#L316) | Resolve an exact ID or rerank candidates, flag hits and optionally append a suggestion |
 
 ### [records.py](../src/adenosine/records.py)
 
@@ -242,6 +267,10 @@ Case describes one labeled query. This module exercises the public search API.
 
 Marks the directory as a Python package.
 
+### [test_associations.py](../tests/test_associations.py)
+
+Exercises promotion, reinforcement, decay, merging and splitting, visibility, historical views, forgetting and L1 budget limits.
+
 ### [test_benchmarks.py](../tests/test_benchmarks.py)
 
 Generated cases, labels, metrics and evaluation gates.
@@ -332,90 +361,59 @@ End-to-end MCP calls over standard input and output.
 
 ## visualization
 
-### [app.js](../visualization/app.js)
+### [live.py](../visualization/live.py)
 
-Playback state, query selection and detail dialogs.
-
-| Definition | What it does |
-|---|---|
-| [`$`](../visualization/app.js#L3) | Find a DOM element by ID |
-| [`pad`](../visualization/app.js#L16) | Format a two-digit number |
-| [`columnId`](../visualization/app.js#L17) | Build the displayed column name |
-| [`topicAt`](../visualization/app.js#L18) | Resolve a topic from its one-based ID |
-| [`signal`](../visualization/app.js#L22) | Calculate one topic’s visual state at a point in playback |
-| [`ramp`](../visualization/app.js#L30) | Scale a time interval to a transition |
-| [`pulse`](../visualization/app.js#L36) | Calculate a brief intensity peak |
-| [`trace`](../visualization/app.js#L45) | Update the retrieval trace |
-| [`render`](../visualization/app.js#L60) | Compute signals and update the scene and controls |
-| [`updateTopic`](../visualization/app.js#L85) | Refresh selected topic details |
-| [`selectTopic`](../visualization/app.js#L96) | Change selection and focus the camera |
-| [`cycle`](../visualization/app.js#L103) | Step through topics |
-| [`setControls`](../visualization/app.js#L109) | Synchronize playback controls |
-| [`pause`](../visualization/app.js#L118) | Stop playback |
-| [`seek`](../visualization/app.js#L124) | Jump to a playback position |
-| [`play`](../visualization/app.js#L131) | Start playback |
-| [`advance`](../visualization/app.js#L141) | Advance time on animation frames |
-| [`loadCase`](../visualization/app.js#L155) | Switch the active query and its matches |
-| [`showDialog`](../visualization/app.js#L175) | Prepare a titled detail dialog |
-| [`append`](../visualization/app.js#L183) | Create and attach a text element |
-| [`openLayer`](../visualization/app.js#L191) | Show the selected memory level |
-| [`openDirectory`](../visualization/app.js#L226) | Open a focus directory entry |
-
-### [build.py](../visualization/build.py)
-
-Local replay builder. Recorder observes an InMemoryStore during benchmark searches.
+Local HTTP server that runs real operations on a test archive, traces them and diffs the archive before and after. One worker thread owns the SQLite connection.
 
 | Definition | What it does |
 |---|---|
-| [`Recorder.__init__`](../visualization/build.py#L27) | Initialize a temporary archive and observation buffers |
-| [`Recorder.ingest`](../visualization/build.py#L33) | Record the imported input and ingestion timing |
-| [`Recorder.candidates`](../visualization/build.py#L39) | Capture the pool and timing before Memory reranks it |
-| [`capture`](../visualization/build.py#L49) | Run benchmark cases and assemble replay data |
-| [`text`](../visualization/build.py#L106) | Read a text asset |
-| [`script`](../visualization/build.py#L110) | Wrap captured data for the browser |
-| [`bundle`](../visualization/build.py#L116) | Inline styles, assets, recording and scripts into the replay |
-| [`bundle.asset`](../visualization/build.py#L117) | Encode an asset as a data URL |
-| [`write`](../visualization/build.py#L135) | Stage output in a temporary file and replace the destination |
-| [`main`](../visualization/build.py#L142) | Capture or reuse the cache and write replay.html |
+| [`short`](../visualization/live.py#L41) | Summarize an argument or result for the trace |
+| [`refs_in`](../visualization/live.py#L74) | Collect record references from arguments and results |
+| [`Tracer`](../visualization/live.py#L95) | Record nested calls, timing, SQL and touched references |
+| [`Tracer.capture`](../visualization/live.py#L105) | Open the root span for one operation |
+| [`Tracer.on_sql`](../visualization/live.py#L115) | Attach an SQL statement to the current call |
+| [`Tracer.wrap`](../visualization/live.py#L119) | Replace an instance method with a traced version |
+| [`Tracer.instrument_associations`](../visualization/live.py#L161) | Trace each new association snapshot |
+| [`collapse`](../visualization/live.py#L166) | Merge repeated sibling calls and total their SQL |
+| [`Lab`](../visualization/live.py#L215) | Own the archive, memory, clock and operation log |
+| [`Lab.load_encoder`](../visualization/live.py#L229) | Load MiniLM if weights are available |
+| [`Lab.open`](../visualization/live.py#L242) | Create the archive, load data and instrument it |
+| [`Lab.instrument`](../visualization/live.py#L258) | Wrap memory, store and encoder methods |
+| [`Lab.ingest_row`](../visualization/live.py#L272) | Import one fixture-format row |
+| [`Lab.load_corpus`](../visualization/live.py#L285) | Import a JSONL corpus in date order |
+| [`Lab.seed`](../visualization/live.py#L293) | Build synthetic sources, facts, focus and feedback |
+| [`Lab.snapshot`](../visualization/live.py#L330) | Describe every layer, link weight and cluster |
+| [`Lab.run`](../visualization/live.py#L407) | Execute one traced operation and diff the archive |
+| [`Lab.ranking`](../visualization/live.py#L432) | Order captured score breakdowns |
+| [`Lab.op_search`](../visualization/live.py#L442) | Search memory |
+| [`Lab.op_read`](../visualization/live.py#L448) | Read a record or view |
+| [`Lab.op_use`](../visualization/live.py#L451) | Record a completed request |
+| [`Lab.op_state`](../visualization/live.py#L454) | Write a dated fact |
+| [`Lab.op_focus`](../visualization/live.py#L458) | Replace L1 |
+| [`Lab.op_ingest`](../visualization/live.py#L461) | Import a source |
+| [`Lab.op_clock`](../visualization/live.py#L468) | Move the simulated date |
+| [`Lab.op_reset`](../visualization/live.py#L477) | Reload seed, corpus or empty data |
+| [`diff`](../visualization/live.py#L489) | Describe changes between two snapshots |
+| [`Hub`](../visualization/live.py#L572) | Fan out operations to event-stream clients |
+| [`make_handler`](../visualization/live.py#L597) | Serve the page, state, operations and events |
+| [`main`](../visualization/live.py#L680) | Parse options and start the local server |
 
-### [demo.js](../visualization/demo.js)
+### [live/app.js](../visualization/live/app.js)
 
-Self-contained sample dataset built by an immediately invoked function. The current index loads .local/snapshot.js instead.
-
-### [field.js](../visualization/field.js)
-
-Canvas drawing, camera and hit testing.
+Browser client. Posts operations and renders traces, rankings, changes and the archive.
 
 | Definition | What it does |
 |---|---|
-| [`createField`](../visualization/field.js#L3) | Create the canvas renderer and bind pointer handlers |
-| [`clamp`](../visualization/field.js#L6) | Bound a numeric value |
-| [`random`](../visualization/field.js#L14) | Generate repeatable drawing variation |
-| [`oval`](../visualization/field.js#L21) | Draw an ellipse |
-| [`glow`](../visualization/field.js#L37) | Paint a soft highlight |
-| [`bundle`](../visualization/field.js#L51) | Construct a reusable visual bundle |
-| [`center`](../visualization/field.js#L137) | Find the vertical midpoint |
-| [`layout`](../visualization/field.js#L161) | Position columns and pins for the available space |
-| [`floor`](../visualization/field.js#L207) | Draw the base plane |
-| [`ring`](../visualization/field.js#L233) | Draw a topic marker |
-| [`drawColumn`](../visualization/field.js#L246) | Paint one column using its signal |
-| [`downlink`](../visualization/field.js#L284) | Draw a focus-to-topic link |
-| [`positionFocus`](../visualization/field.js#L328) | Position the focus items |
-| [`screenY`](../visualization/field.js#L332) | Transform a vertical coordinate for the camera |
-| [`drawFocus`](../visualization/field.js#L346) | Render the focus layer |
-| [`connect`](../visualization/field.js#L357) | Draw a path between columns |
-| [`cubic`](../visualization/field.js#L364) | Interpolate a curve coordinate |
-| [`routes`](../visualization/field.js#L382) | Choose links among active columns |
-| [`distance`](../visualization/field.js#L390) | Measure separation between two column heads |
-| [`label`](../visualization/field.js#L397) | Draw a topic caption |
-| [`showLayers`](../visualization/field.js#L447) | Display detail layers for a column |
-| [`draw`](../visualization/field.js#L464) | Redraw the scene |
-| [`move`](../visualization/field.js#L499) | Set a camera target |
-| [`frame`](../visualization/field.js#L517) | Advance an animated camera move |
-| [`interpolate`](../visualization/field.js#L519) | Interpolate one camera property |
-| [`focus`](../visualization/field.js#L528) | Center the camera on a topic |
-| [`zoom`](../visualization/field.js#L535) | Scale around a screen point |
-| [`pick`](../visualization/field.js#L542) | Resolve a pointer location to a topic |
-| [`contains`](../visualization/field.js#L545) | Check a point against column bounds |
-| [`render`](../visualization/field.js#L597) | Apply new selection, signals and playback time before drawing |
-| [`fit`](../visualization/field.js#L604) | Reset the camera to its initial framing |
+| [`chip`](../visualization/live/app.js#L30) | Render a clickable record reference |
+| [`bar`](../visualization/live/app.js#L36) | Render a weight bar with an optional threshold |
+| [`receive`](../visualization/live/app.js#L71) | Apply an operation result and new snapshot |
+| [`connect`](../visualization/live/app.js#L81) | Subscribe to live updates |
+| [`renderCalls`](../visualization/live/app.js#L126) | Draw the call tree |
+| [`renderRanking`](../visualization/live/app.js#L149) | Draw score breakdowns for a search |
+| [`renderChanges`](../visualization/live/app.js#L173) | List archive changes |
+| [`renderHits`](../visualization/live/app.js#L183) | Show search hits and feedback controls |
+| [`renderL2`](../visualization/live/app.js#L226) | Show clusters, link weights and facts |
+| [`renderL3`](../visualization/live/app.js#L253) | Show sources and passages |
+| [`renderGraph`](../visualization/live/app.js#L280) | Draw the feedback link graph |
+| [`highlight`](../visualization/live/app.js#L317) | Mark records returned, changed or touched |
+| [`wire`](../visualization/live/app.js#L385) | Bind forms, clock and reference clicks |

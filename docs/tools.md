@@ -14,15 +14,19 @@ The Python service uses the same inputs. Its search returns a list of pages, wit
 
 | Reference | What opens |
 | --- | --- |
-| Omitted or `L1` | Current focus in `record.content` plus a budgeted, generated topic list. Keep the two separate when writing. |
-| `topic:Jobs` | Current lines for the topic, including dates, flags, status IDs and evidence IDs |
+| Omitted or `L1` | Current focus in `record.content` plus a budgeted directory of groups and topics. Keep the two separate when writing. |
+| `L2` | Learned groups ranked by strength, followed by topic entries for explicit facts |
+| `cluster:…` | Member passages and recent supporting request IDs. Use `record.evidence` to open originals. |
+| `topic:Jobs` | Groups containing passages tagged Jobs or cited by Jobs facts, followed by dated statements and evidence IDs |
 | `state:…` | A specific dated item/fact claim with its evidence and author |
 | `ev:…` | An exact passage, its source, zero-based start and exclusive end, speaker when recognized, adjacent passage IDs and fidelity |
 | `src:…` | A version of an original. Use the passage start as the source offset to read around it. |
 | `links:<record-ref>` | Frequently helpful companions and their supporting request IDs |
 | `use:…` | The submitted public question, writer, date, opened references and helpful subset |
 
-For dates use YYYY-MM-DD. On topics or search, `as_of` considers records through that day and `history` includes superseded values. An exact ID can open its own historical record. L1 has no historical view. Search kinds are `state`, `passage`, `source`, `summary` and `note`. A verbatim original permits quoting. Inspect `quotable`, flags and attribution before using a passage.
+For dates use YYYY-MM-DD. On topics or search, `as_of` considers records through that day and `history` includes superseded values. An exact ID can open its own historical record. L1 has no historical view. Search kinds are `cluster`, `state`, `passage`, `source`, `summary` and `note`. A verbatim original permits quoting. Inspect `quotable`, flags and attribution before using a passage.
+
+Use `search("interview", kind="cluster")` to rank groups by matching terms in their member text and metadata, breaking ties by group rank. Ordinary document searches keep their existing ranking. Use `as_of` to reconstruct the groups active on a particular date. The `history` switch applies to stored records. A cluster can change membership, so submit individual helpful passage IDs in feedback. See [the promotion rule](architecture.md#learned-l2-groups).
 
 ## Write examples
 

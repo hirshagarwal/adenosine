@@ -1,4 +1,3 @@
-# Standalone snapshots include source text, questions and private test fixtures.
-/replay.html
-/replay.html.tmp
+# Old replay recordings may hold source text, questions and private test fixtures.
 /.local/
+/replay.html

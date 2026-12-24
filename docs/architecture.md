@@ -5,7 +5,7 @@ Adenosine keeps a small working context in front of a persistent local archive. 
 | Level | Contents | How it changes |
 | --- | --- | --- |
 | L1 · Current context | Editable focus and a short directory | The agent updates the focus. The store builds the directory on each read. |
-| L2 · Topic state | Dated statements with evidence IDs | New statements supersede older values of the same fact. |
+| L2 · Associations and topic state | Learned groups of passages and dated statements with evidence IDs | Helpful co-use builds groups. New statements supersede older values of the same fact. |
 | L3 · Evidence | Exact passages, offsets, speakers, and neighbors | The importer splits a source once, preserving its wording. |
 | L4 · Sources | Original text and provenance | An edit creates a new immutable version. |
 
@@ -19,9 +19,22 @@ A trusted importer registers a UTF-8 snapshot. Capture metadata includes the aut
 
 Original records and passages cannot be overwritten by an agent. A model-written export is useful context even though it cannot confirm a quote. Historical questions can open exact IDs or use dates. Importing a summary never recreates missing original text.
 
+## Learned L2 groups
+
+The [association module](../src/adenosine/associations.py) builds L2 at read time from public L3 passages and the latest 1,000 public feedback records through the requested day. No background job, embedding model or LLM is needed. Import, search and opening a result alone give no credit.
+
+1. A completed request gives each pair of distinct helpful passage IDs one unit of support. That contribution halves every 90 days.
+2. A pair becomes a link when its contributions sum to at least 1.25. Two fresh requests suffice. Replaced passages and private passages cannot connect groups.
+3. Each connected component of those links forms one cluster. If A links to B and B links to C, all three belong together. Only the direct neighbors appear in `links:B`. Co-use indicates relevance. The passages can still contradict each other.
+4. Cluster strength sums the decayed contributions of distinct supporting requests. A request that supports three edges counts once. Stronger groups rank first, then more recently activated groups. L1 alternates groups and topic lines within its existing budget.
+
+For example, two uses on the same day give a pair strength 2. After 90 days without reinforcement, support is 1 and the group disappears. The original passages remain. Losing a link can also split a larger group. `cluster:` IDs depend on membership, so they survive reinforcement and index rebuilds but can change after a merge or split. Cite the `ev:` IDs for durable evidence.
+
+Use `memory.read("L2")` for the directory, `memory.clusters()` for membership, strength, last activation and supporting use IDs, and `memory.read(group.ref)` for passages. Pass `as_of="YYYY-MM-DD"` for a dated snapshot. The host can tune the defaults via `Memory(store, association_policy=AssociationPolicy(min_support=1.5, half_life_days=60))`. This policy also controls pairwise links and the half-life for feedback hints and suggestions.
+
 ## Consolidation
 
-After import, the host can call `consolidate(store, complete)`. The supplied function receives the [instructions](../src/adenosine/consolidation.py) and one passage with its speaker and date. Only public passages are selected by default. Passing `private_topic` selects that exact scope alone. Use a model authorized for that scope.
+The host can optionally call `consolidate(store, complete)` to add explicit statements alongside the groups. The supplied function receives the [instructions](../src/adenosine/consolidation.py) and one passage with its speaker and date. Only public passages are selected by default. Passing `private_topic` selects that exact scope alone. Use a model authorized for that scope.
 
 The model returns up to eight objects with `topic`, `item`, `fact` and `content`. The host validates the fields, attaches the passage ID, date and scope, then calls `Memory.write("state", ...)`. The model decides what the text means. Verify consequential claims against the original. The host skips identical evidence-backed values for the same key and day. Different wording can still produce a conflict. Later dates use normal state supersession.
 

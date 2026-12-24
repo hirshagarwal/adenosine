@@ -40,6 +40,22 @@ The host selects the transcript, privacy scope and fidelity. Use `private_topic=
 - `origin` is `transcript:<id>`. The default date is the day of `updated_at`. Pass `date="YYYY-MM-DD"` to supply an event date. Source text is preserved. For compatibility, titles and tags have whitespace normalized, titles are limited to 240 characters and the first 16 tags become topics.
 - Each call creates an immutable source. Keep a host mapping from transcript ID and revision to the returned source ID. Skip already captured revisions. For an edit, pass the prior source as `replaces` in the same scope. Historical searches can still retrieve earlier snapshots. Deleting a Lighthouse transcript does not delete previously captured copies.
 
+## Import a Claude export for testing
+
+From the repository root in PowerShell, use a separate local archive. The first line makes the source checkout available without installation.
+
+```powershell
+$env:PYTHONPATH = "src"
+.venv\Scripts\python.exe -m adenosine --lexical --db local/archives/conversations-test.db import-conversations local/conversations.json
+.venv\Scripts\python.exe -m adenosine --lexical --db local/archives/conversations-test.db audit
+```
+
+The archive contains personal text. Keep it local. By default all its readers can search it. For scoped access, add `--private-topic NAME` before the subcommand on both import and search. The lexical option skips embedding generation.
+
+The importer streams a UTF-8 JSON array. Each linear chat becomes one L4 snapshot dated by `updated_at`, with origin `claude:<uuid>`. Only human and assistant text blocks enter the transcript. Flat message text, summaries, attachments, tool payloads and reasoning blocks are excluded. Mixed transcripts use model fidelity so they cannot certify quotes. The normal L3 passage index is built automatically.
+
+Run one importer per archive. Each snapshot commits separately. After interruption, rerun the command to resume. The JSON report counts unchanged and changed IDs within the same privacy scope. Both are skipped to preserve the existing dataset. Use a fresh database to test a revised export. Empty, nonlinear (including branched or out-of-order) and invalid conversations are counted separately. Malformed JSON stops the run.
+
 ## Use the memory API
 
 `Memory.read()` returns a `Page`. `Memory.write(...)` returns a reference. `Memory.search(...)` returns a list of pages. Use `page.public()` for a JSON-compatible representation. See the [tool reference](tools.md) for fields, provenance and permissions. Keep the store under host control and expose only the intended operations.

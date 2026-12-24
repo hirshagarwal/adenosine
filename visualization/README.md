@@ -1,19 +1,55 @@
-# Adenosine recall explorer
+# Adenosine visualization
 
-Open [index.html](index.html) directly in a modern browser. Keep the files in this folder together. The demo works offline and does not read or write the test corpus, benchmark reports or memory store.
+## Live inspector
 
-Choose a question or press **Run recall**. Use the timeline to pause at a stage. Hover over an upper **L1** column to highlight its links or select it to read the corresponding directory entries. Select a topic in the directory or the lower field to zoom in, then open **L2** for the topic state, **L3** for the quoted passage or **L4** for the original message or transcript. **Esc** closes the current dialog or fits the whole field.
+A working view of the real memory code. Every button runs an actual `Memory` or `SQLiteStore`
+call against a test archive, and the page shows what was called, how candidates were weighted,
+and what changed.
 
-## What the demo represents
+```powershell
+.venv\Scripts\python visualization\live.py
+```
 
-The three L1 columns represent tasks in the same shared focus. Each points down to three of the 37 L2 topics. These nine directory entries stay fixed when the query changes. Each upper column lights up with its strongest linked topic. The counts at the bottom cover L2 topics only.
+Then open <http://127.0.0.1:8765>. Options:
 
-During playback the columns stay in place. Light travels along the directory links and the arcs between L2 topics. The grouping, arcs, activation percentages, candidate lists and timings are simulated.
+| Flag | Effect |
+| --- | --- |
+| *(none)* | In-memory archive seeded with synthetic data: the benchmark fixtures, four launch and hiring chats, dated facts (one superseded, one same-day conflict), L1 focus and three earlier uses that form one cluster |
+| `--empty` | Start from an empty in-memory archive |
+| `--corpus FILE.jsonl` | Load a corpus in the fixture format, e.g. one from `testdata/generated/` |
+| `--db FILE` | Open an existing archive. **Writes are real**, so only use a copy |
+| `--lexical` | Skip the embedding model. Otherwise MiniLM loads from `--model-dir`, `local/models` or `.models` if present |
+| `--port N` | Default 8765. The server only binds to 127.0.0.1 |
 
-- [demo.js](demo.js) contains the example records and three ranked result sets.
-- [app.js](app.js) controls playback, selection and record inspection. The `signal` function supplies the illustrative activation curves.
-- [field.js](field.js) draws the columns and handles navigation.
-- [styles.css](styles.css) and [index.html](index.html) define the interface.
-- [assets/](assets/) contains the dark-background mark and Outfit wordmark font from the supplied Adenosine logo package, with the [font license](assets/Outfit-OFL.txt).
+### Layout
 
-For future integration, see [evaluation](../docs/evaluation.md) and [memory layers](../docs/architecture.md). Benchmark reports omit query and transcript text. A replay with readable evidence would also need the matching corpus or an explicit export of the relevant records.
+- **Actions** (left) — Search, Read, Feedback (record a use), Ingest, Fact (write a dated state), Focus (replace L1).
+  After a search, tick the results that helped and press **Record use** to reinforce them together.
+  Use **cite** on any passage to add it to the evidence of a fact, focus or feedback.
+- **Operation** (middle) — the selected call:
+  - **Calls**: the nested call tree across `memory.*`, `store.*`, `assoc.*` and `encoder.*`, with time,
+    SQL statement counts and, on click, sample arguments, results and the SQL itself. Repeated calls are merged (×N).
+  - **Ranking**: every search candidate with its score split into the weighted parts
+    (coverage, lexical, semantic, phrase, original, verbatim, state), showing which made the top *k*.
+  - **Changes**: a plain-language diff of the archive: new records, link weights moving, links promoted
+    or falling below threshold, clusters forming, growing or dissolving, facts becoming historical, stale or conflicting.
+  - **Result**: the raw JSON an agent would receive.
+- **Archive** (right) — L1 focus and generated directory; L2 clusters, all links with support against the
+  promotion threshold, dated facts with flags; L3/L4 sources and passages; uses with decay weight; a link graph.
+  Rows are highlighted by the selected operation: orange = returned, green = added or changed, blue = touched by calls.
+- **Clock** (top) — the simulated date that all feedback weights decay against. Jump +1/+7/+30/+90 days to
+  watch clusters fade (support halves every 90 days; links promote at 1.25 by default).
+- **History** (bottom) — every operation this session. Click one to inspect it again. Other open tabs update live.
+
+Click any reference chip to read that record, which is traced like any other call.
+
+### How it works
+
+[live.py](live.py) is a standard-library HTTP server. A single worker thread owns the SQLite connection.
+Tracing wraps the instance methods of one `Memory`, its `SQLiteStore`, each `Associations` snapshot and
+the encoder, and attaches SQL statements via `sqlite3`'s trace callback. Library code is unchanged apart
+from `Memory._score_parts`, which exposes the existing ranking terms. Snapshots before and after each
+operation produce the diff. Updates stream to the page over server-sent events.
+
+It is a development tool with no authentication. It refuses non-local `Host` headers and requires JSON
+posts, so other websites cannot drive it. Keep real personal or client data out of it.

@@ -179,14 +179,14 @@ class SQLiteStore:
                             (ref, data["date"], json.dumps(data, ensure_ascii=False)))
         return ref
 
-    def uses(self, ref=None):
+    def uses(self, ref=None, *, until="9999-12-31"):
         sql = "SELECT ref, data FROM usage "
-        args = ()
+        args = (until,)
         if ref is not None:
-            sql += "WHERE ref=?"
-            args = (ref,)
+            sql += "WHERE ref=? AND day<=?"
+            args = (ref, until)
         else:
-            sql += "ORDER BY day DESC,rowid DESC LIMIT 1000"
+            sql += "WHERE day<=? ORDER BY day DESC,rowid DESC LIMIT 1000"
         for key, data in self.db.execute(sql, args):
             yield key, json.loads(data)
 
