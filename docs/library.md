@@ -74,14 +74,19 @@ ref = index_transcript(store, transcripts, transcript_id, author="lighthouse", f
 memory = Memory(store, external_adapters={
     ("lighthouse", "transcript"): TranscriptAdapter(transcripts)
 })
-pages = memory.expand(store.evidence(ref)[0], before=1, after=1)
+passages = store.evidence(ref) if ref else []
+pages = memory.expand(passages[0], before=1, after=1) if passages else []
 ```
 
 This adapter reads a complete pinned Lighthouse revision to reconcile the index. Use it for initial sync and hosts with a paged text interface. Human/Assistant transcripts use exchange positions as keys. Appends keep those positions stable. For inserts and reordering, prefer native message IDs with the unit API. Expansion reads the pinned revision again. The reader must be authorized for that scope. For a private reader, supply the same `private_topic` to the indexer, `Memory` and `TranscriptAdapter`.
 
+Transcript capture and indexing skip entries explicitly tagged `meditation` or `reflection`, including plural forms. Both return `None` for these entries. Reconciliation retires any previously indexed passages when the tags change. Authored records retain their citations with stale evidence flags.
+
 Lighthouse can index a deeper memory file with `adenosine.lighthouse.index_markdown`.
 Pass its stable active-memory path, complete Markdown text, and revision. This stores
-one verbatim L3 passage per file, with character offsets into that revision.
+one verbatim L3 passage per file, with character offsets into that revision. Public
+records expose `provenance` as `legacy_memory` for Lighthouse Markdown and
+`ingested_transcript` for transcripts.
 
 ## Import one approved snapshot
 
@@ -100,7 +105,7 @@ def capture(db_path, transcripts, transcript_id, *, fidelity, private_topic,
             fidelity=fidelity, private_topic=private_topic,
             revision=revision, replaces=previous_source,
         )
-        return source, store.evidence(source)
+        return source, store.evidence(source) if source else []
 
 
 def lookup(db_path, query, *, private_topic=None):

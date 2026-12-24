@@ -465,6 +465,22 @@ class _SQLiteArchive:
         if reembed:
             self._execute("DELETE FROM main.$vectors WHERE ref=?", (record.ref,))
 
+    def retire_external(self, source, *, private_topic=None, expected_revision=None):
+        """Retire indexed units while keeping authored records and their citations."""
+        private_topic = label(private_topic) if private_topic is not None else None
+        with self.transaction():
+            prior = self._external_source(source, private_topic)
+            if expected_revision is not None and (prior is None or prior[1] != expected_revision):
+                raise ValueError("External source revision changed before retirement")
+            if prior is None or prior[1] == "deleted":
+                return False
+            ref, revision = prior
+            previous = self.get(ref)
+            retired = replace(previous, title="Retired source", topics=(), people=(),
+                              external=replace(previous.external, revision="deleted"))
+            self._sync_external(retired, (), (), True, revision)
+        return True
+
     def remove_external(self, source, *, private_topic=None, expected_revision=None):
         """Remove an indexed external source and its dependent local records."""
         private_topic = label(private_topic) if private_topic is not None else None
@@ -649,6 +665,7 @@ class _SQLiteArchive:
     def candidates(self, query, terms, private, until, history, kind, semantic):
         """Generate lexical and vector candidates within the same visibility scope."""
         condition = """(c.privacy IS NULL OR c.privacy=?) AND c.day<=?
+            AND NOT EXISTS (SELECT 1 FROM main.$external_sources s WHERE s.ref=c.ref AND s.revision='deleted')
             AND (c.kind='concept' OR NOT EXISTS (SELECT 1 FROM main.$dependencies d
                  JOIN main.$retired_external x ON d.target=x.ref WHERE d.owner=c.ref))"""
         values = [private, until]

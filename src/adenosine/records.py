@@ -194,6 +194,14 @@ class Record:
                 and not (self.kind == "source" and self.external is not None))
 
     @property
+    def provenance(self):
+        if self.external and self.external.source.provider == "lighthouse":
+            return {"transcript": "ingested_transcript", "markdown": "legacy_memory"}.get(
+                self.external.source.source_type)
+        if self.kind in ("source", "passage") and self.media in ("chat", "transcript"):
+            return "ingested_transcript"
+
+    @property
     def identity(self):
         if self.kind == "state":
             return state_identity(self.private_topic, self.topics[0], self.item, self.fact)
@@ -217,6 +225,8 @@ class Page:
         result["record"] = {k: v for k, v in result["record"].items()
                             if k in ("ref", "kind", "content") or v not in (None, "", (), [])}
         result["record"]["quotable"] = self.record.quotable
+        if self.record.provenance:
+            result["record"]["provenance"] = self.record.provenance
         if not self.opening:
             del result["opening"]
         return result

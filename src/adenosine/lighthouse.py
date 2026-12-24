@@ -1,4 +1,4 @@
-"""Trusted indexing and optional transcript snapshot capture for Lighthouse."""
+"""Trusted transcript capture and legacy memory indexing for Lighthouse."""
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -13,11 +13,17 @@ class TranscriptReader(Protocol):
              revision: int | None) -> Mapping[str, Any]: ...
 
 
+def is_conversation_transcript(tags) -> bool:
+    """Use Lighthouse's explicit tags to exclude generated library entries."""
+    return not any(tag.strip().casefold() in {"meditation", "meditations", "reflection", "reflections"}
+                   for tag in tags)
+
+
 def ingest_transcript(store: SnapshotStore, transcripts: TranscriptReader, transcript_id: str, *,
                       author: str, fidelity: str, private_topic: str | None = None,
                       date: str | None = None, revision: int | None = None,
-                      replaces: str | None = None) -> str:
-    """Copy one complete revision and return its Adenosine source reference.
+                      replaces: str | None = None) -> str | None:
+    """Copy a conversation revision, or return None for excluded transcript tags.
 
     Pass a Lighthouse TranscriptStore instance. The caller controls scope, fidelity
     and version lineage. A changed or incomplete read never reaches the archive.
@@ -28,7 +34,9 @@ def ingest_transcript(store: SnapshotStore, transcripts: TranscriptReader, trans
         if not prior or prior.origin != origin:
             raise ValueError("Expected a prior snapshot of this transcript")
 
-    first, text = _read_transcript(transcripts, transcript_id, revision)
+    first, text = _read_transcript(transcripts, transcript_id, revision, conversations_only=True)
+    if text is None:
+        return None
     # Lighthouse allows longer titles and more tags than the archive.
     title = " ".join(first["title"].split())[:240]
     topics = [" ".join(tag.split()) for tag in first["tags"][:16]]
@@ -38,7 +46,7 @@ def ingest_transcript(store: SnapshotStore, transcripts: TranscriptReader, trans
                         replaces=replaces)
 
 
-def _read_transcript(transcripts, transcript_id, revision):
+def _read_transcript(transcripts, transcript_id, revision, *, conversations_only=False):
     """Read one complete, revision-pinned transcript before updating the index."""
     offset = 0
     chunks = []
@@ -51,6 +59,8 @@ def _read_transcript(transcripts, transcript_id, revision):
         if (page["id"] != transcript_id or page["revision"] != revision
                 or page["offset"] != offset or page["chars"] != first["chars"]):
             raise ValueError("Transcript changed during capture")
+        if offset == 0 and conversations_only and not is_conversation_transcript(page["tags"]):
+            return first, None
         chunk = page["content"]
         chunks.append(chunk)
         offset += len(chunk)
@@ -64,11 +74,15 @@ def _read_transcript(transcripts, transcript_id, revision):
 
 
 def index_transcript(store: ExternalIndexStore, transcripts: TranscriptReader, transcript_id, *, author, fidelity,
-                     private_topic=None, revision=None, expected_revision=None):
-    """Reconcile a complete Lighthouse revision without storing the L4 transcript."""
-    first, text = _read_transcript(transcripts, transcript_id, revision)
+                     private_topic=None, revision=None, expected_revision=None) -> str | None:
+    """Reconcile a conversation revision, or retire an excluded transcript from the index."""
+    source = ExternalSource("lighthouse", "transcript", transcript_id)
+    first, text = _read_transcript(transcripts, transcript_id, revision, conversations_only=True)
+    if text is None:
+        store.retire_external(source, private_topic=private_topic, expected_revision=expected_revision)
+        return None
     return store.index_external(
-        ExternalSource("lighthouse", "transcript", transcript_id),
+        source,
         str(first["revision"]), transcript_units(text), replace=True,
         title=" ".join(first["title"].split())[:240], date=first["updated_at"][:10],
         topics=[" ".join(tag.split()) for tag in first["tags"][:16]],
@@ -101,7 +115,9 @@ class TranscriptAdapter:
         if private_topic != self.private_topic:
             raise PermissionError("Transcript reader scope mismatch")
         _, text = _read_transcript(self.transcripts, reference.source.source_id,
-                                   int(reference.revision))
+                                   int(reference.revision), conversations_only=True)
+        if text is None:
+            raise ValueError("Transcript is excluded from the index")
         units = list(transcript_units(text))
         for i, unit in enumerate(units):
             if unit.key == reference.key and unit.locator == reference.locator:

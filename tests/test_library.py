@@ -55,6 +55,7 @@ with adenosine.InMemoryStore() as store:
 class TranscriptReader:
     """Small pages with the same offsets and revision fields as Lighthouse."""
     text = "Kai: Tuesday\r\nZoë: Bring the compass 🧭"
+    tags = ["maps", "travel"]
 
     def __init__(self):
         self.calls = []
@@ -62,7 +63,7 @@ class TranscriptReader:
     def read(self, transcript_id, offset=0, revision=None):
         self.calls.append((offset, revision))
         end = min(offset + 12, len(self.text))
-        return dict(id=transcript_id, title="Map room", tags=["maps", "travel"],
+        return dict(id=transcript_id, title="Map room", tags=self.tags,
                     updated_at="2026-01-07T16:30:00+00:00", revision=3, chars=len(self.text),
                     content=self.text[offset:end], offset=offset,
                     next_offset=end if end < len(self.text) else None)
@@ -107,3 +108,9 @@ class CaptureTests(unittest.TestCase):
                 self.reader.read = changed
                 self.capture()
             self.assertEqual(list(self.store.records()), [])
+
+    def test_capture_skips_excluded_tags_before_reading_additional_pages(self):
+        self.reader.tags = ["maps"] * 16 + [" MEDITATION "]
+        self.assertIsNone(self.capture())
+        self.assertEqual(self.reader.calls, [(0, None)])
+        self.assertEqual(list(self.store.records()), [])

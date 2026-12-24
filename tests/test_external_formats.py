@@ -13,12 +13,13 @@ from adenosine.units import claude_units, exchange_unit, markdown_units
 class Reader:
     revision = 1
     text = "Human: Anima?\nAssistant: January."
+    tags = ("career",)
 
     def read(self, transcript_id, *, offset, revision):
         end = min(len(self.text), offset + 23)
         return dict(id=transcript_id, revision=self.revision, offset=offset, chars=len(self.text),
                     next_offset=end if end < len(self.text) else None, content=self.text[offset:end],
-                    updated_at="2026-01-10", tags=["career"], title="Job search")
+                    updated_at="2026-01-10", tags=self.tags, title="Job search")
 
 
 class ExternalFormatTests(unittest.TestCase):
@@ -78,6 +79,30 @@ class ExternalFormatTests(unittest.TestCase):
             adapter.expand.return_value = bad
             with self.assertRaises(ValueError):
                 memory.expand(anchor)
+
+    def test_excluded_revision_retires_passages_and_retains_authored_concepts(self):
+        reader = Reader()
+        memory = Memory(self.store)
+
+        def sync():
+            return index_transcript(self.store, reader, "chat", author="host", fidelity="model")
+
+        source = sync()
+        passage, = self.store.evidence(source)
+        self.assertEqual(memory.read(passage).public()["record"]["provenance"], "ingested_transcript")
+        memory.write_concept("concept:jobs", "Jobs", "Career decisions", evidence=[passage])
+        reader.revision += 1
+        reader.tags = (" Reflection ",)
+        self.assertIsNone(sync())
+        self.assertIsNone(sync())
+        self.assertEqual(self.store.evidence(source), [])
+        self.assertFalse(memory.search("Anima"))
+        self.assertFalse(memory.search("transcript", kind="source"))
+        self.assertEqual(memory.read("concept:jobs").record.evidence, (passage,))
+        reader.revision += 1
+        reader.tags = ("career",)
+        self.assertEqual(sync(), source)
+        self.assertTrue(memory.search("Anima"))
 
     def test_known_message_boundaries(self):
         unit = exchange_unit("q1", "Example?", "Quoted dialogue:\nHuman: hello")
