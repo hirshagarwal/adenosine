@@ -216,13 +216,13 @@ After Lighthouse backfill, use the same Python environment and Lighthouse settin
 as the backfill. Run this as the Lighthouse service user with read access to the export.
 
 ```sh
-python -m adenosine import-conversations --lighthouse /path/to/conversations.json
+python -m lighthouse_adenosine_sources --conversations /path/to/conversations.json
 ```
 
 The command uses the existing index in `library.sqlite3` under
 `LIGHTHOUSE_TRANSCRIPTS_DIR` or `$LIGHTHOUSE_BASE_DIR/transcripts`. If neither is set,
-the default directory is `/home/ubuntu/lighthouse/transcripts`. To select a specific
-library, add `--db /path/to/library.sqlite3` before `import-conversations`.
+the default directory is `/home/ubuntu/lighthouse/transcripts`. The Adenosine CLI
+also supports `import-conversations --lighthouse` with an optional global `--db` override.
 The export becomes searchable as ingested transcripts in the shared index. Rerun the
 same command to resume an interrupted import.
 

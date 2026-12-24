@@ -1,13 +1,13 @@
 """Local CLI and stdio MCP adapter. No network listener or remote archive access."""
 import argparse
-from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 
-from . import InMemoryStore, LighthouseStore, Memory, MiniLM, SQLiteStore
+from . import InMemoryStore, Memory, MiniLM, SQLiteStore
+from .lighthouse import open_lighthouse_index
 
 
 def _revision_info(record):
@@ -284,19 +284,6 @@ def _lighthouse_db():
     return transcripts / "library.sqlite3"
 
 
-@contextmanager
-def _open_lighthouse_index(path, encoder):
-    path = path.resolve()
-    if not path.is_file():
-        raise ValueError(f"No Lighthouse library at {path}. Check LIGHTHOUSE_TRANSCRIPTS_DIR or --db.")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
-                                 isolation_level=None, timeout=15)) as db:
-        tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not {"transcripts", "adenosine_memory", "adenosine_catalog"} <= tables:
-            raise ValueError(f"No backfilled Lighthouse index at {path}. Run Lighthouse backfill first.")
-        yield LighthouseStore(db, encoder)
-
-
 def _execute(args):
     folder = args.model_dir
     encoder = None
@@ -309,7 +296,7 @@ def _execute(args):
     if args.cmd == "demo":
         archive = InMemoryStore(encoder)
     elif getattr(args, "lighthouse", False):
-        archive = _open_lighthouse_index(args.db, encoder)
+        archive = open_lighthouse_index(args.db, encoder=encoder)
     else:
         if args.cmd in ("audit", "backup", "rebuild") and not args.db.is_file():
             raise ValueError("Expected an existing archive")

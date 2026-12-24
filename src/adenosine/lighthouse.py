@@ -1,5 +1,8 @@
 """Trusted transcript capture and legacy memory indexing for Lighthouse."""
 from collections.abc import Mapping
+from contextlib import closing, contextmanager
+from pathlib import Path
+import sqlite3
 from typing import Any, Protocol
 
 from .records import ExternalExpansion, ExternalSource, ExternalUnit
@@ -11,6 +14,20 @@ from .units import transcript_units
 class TranscriptReader(Protocol):
     def read(self, transcript_id: str, /, *, offset: int,
              revision: int | None) -> Mapping[str, Any]: ...
+
+
+@contextmanager
+def open_lighthouse_index(path: Path, *, encoder=None):
+    """Open a backfilled index for imports that commit one snapshot at a time."""
+    path = path.resolve()
+    if not path.is_file():
+        raise ValueError(f"No Lighthouse library at {path}. Check LIGHTHOUSE_TRANSCRIPTS_DIR.")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                                 isolation_level=None, timeout=15)) as db:
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not {"transcripts", "adenosine_memory", "adenosine_catalog"} <= tables:
+            raise ValueError(f"No backfilled Lighthouse index at {path}. Run Lighthouse backfill first.")
+        yield LighthouseStore(db, encoder)
 
 
 def is_conversation_transcript(tags) -> bool:
