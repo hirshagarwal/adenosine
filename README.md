@@ -1,23 +1,29 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="logo/adenosine-mark-dark.svg">
-    <img src="logo/adenosine-mark.svg" alt="Adenosine logo" width="38" height="38" align="absmiddle">
-  </picture>
-  Adenosine
-</h1>
+# Adenosine
 
-Adenosine gives AI agents a shared local memory. Agents can pick up the current focus, search past conversations and documents, and trace each passage back to its source. Python, the CLI and the Model Context Protocol (MCP) server expose `read`, `write` and `search`.
+Adenosine is a local memory system designed to give AI agents a shared, evolving understanding of a user. The goal is continuity across models and apps. A new agent should know what matters to you, pick up active threads and trace what it remembers back to the original conversation or document.
 
 ## How memory works
 
-| Layer | What it holds |
+| Layer | Role in the design |
 | --- | --- |
-| L1 · Current context | The agent’s editable focus and a short directory of topics and groups. |
-| L2 · Topics and associations | Dated facts linked to evidence and groups of passages repeatedly marked helpful together. |
-| L3 · Evidence | Searchable passages with source offsets, speaker labels and links to adjacent passages. |
-| L4 · Sources | Immutable snapshots with provenance. Edits create new versions. |
+| L1 · Core context | A short, actively maintained portrait of the user and a list of active topics. It keeps enduring context in view even when it's rarely mentioned. |
+| L2 · Knowledge and associations | Links between passages often retrieved together, plus optional summaries and facts that cite their evidence. A single passage can support a fact. |
+| L3 · Evidence | Searchable passages with speaker labels, source offsets and links to adjacent passages. |
+| L4 · Sources | Immutable snapshots of conversations and documents. Edits create new versions. |
 
-Importing a source creates L4 and L3 records. L2 groups form from explicit feedback on completed requests and fade as that feedback ages. Importing or searching alone gives passages no credit. [How associations work](docs/architecture.md#learned-l2-groups)
+**Awake**, the system should learn from ordinary use without extra model calls. Ingestion creates L4 sources and indexes L3 passages. Repeated retrieval of passages together should strengthen L2 links over time. Those links suggest relevance, not proof that a passage helped.
+
+**During optional sleep**, a model chosen by the host can review new passages and related groups, distill L2 knowledge and propose revisions to the existing L1 portrait and active topics.
+
+## Intended retrieval behavior
+
+The host supplies L1 as default context. Each fetch searches both L2 and L3. For equally relevant results, prefer a current L2 synthesis, then passages reached through L2 links, then direct L3 matches. A fresh direct match can outrank an older summary. Return a compact set without duplicates, with references back to L4 for verification.
+
+## What works today
+
+Python, the CLI and the Model Context Protocol (MCP) server expose `read`, `write` and `search`. L1 combines editable focus text with an automatically generated directory. L2 groups form from [explicit helpful feedback](docs/architecture.md#learned-l2-groups) and weaken over time. Search can add one related suggestion. A host can also run [fact extraction](examples/consolidate.py) on individual passages.
+
+Automatic co-retrieval learning, unified ranking across layers and periodic revision of group summaries and L1 are planned.
 
 ## Quickstart
 
