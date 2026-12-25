@@ -25,6 +25,45 @@ class FetchTests(unittest.TestCase):
     def refs(self, query, **kwargs):
         return [p.record.ref for p in self.m.fetch(query, **kwargs).hits]
 
+    def test_precision_and_concept_body(self):
+        good = self.add("Strata enclosure tolerances need revision.")
+        self.add("Ingest run finished without revision.")
+        self.add("Personality test tolerances vary.")
+        self.assertEqual(self.refs("Strata enclosure tolerances revision"), [good])
+        self.m.write_concept("projects/lighthouse.md", "Adenosine", "MCP migration.")
+        self.assertEqual(self.refs("Adenosine"), [])
+
+    def test_fetch_keeps_matching_sentences_and_offsets(self):
+        body = "Old migration notes. " * 250 + "Adenosine supports recall. " + "Next step. " * 100
+        self.m.write_concept("projects/lighthouse.md", "Lighthouse", body)
+        result = self.m.fetch("Adenosine", token_budget=81)
+        hit, = result.hits
+        self.assertTrue(hit.record.content.startswith("Adenosine supports recall."))
+        self.assertTrue(hit.record.content.endswith("."))
+        self.assertEqual(body[hit.offset:hit.next_offset], hit.record.content)
+        self.assertLessEqual(result.tokens, 81)
+
+    def test_expansion_promotes_lower_direct_across_conversations(self):
+        for expand in (False, True):
+            with self.subTest(expand=expand), InMemoryStore() as store:
+                memory = Memory(store, clock=lambda: self.now)
+                for text in ("Strata prototype", "Design", "Design options", "Design options reviewed",
+                             "Design enclosure tolerances require two millimeters of clearance"):
+                    store.ingest("Human: " + text + "\nAssistant: Recorded.", date=self.now,
+                                 media="chat", author="test", fidelity="verbatim", title="Notes")
+                memory.fetch("Strata", conversation_id="learn", turn_id="1")
+                initial = memory.fetch("Design", conversation_id="learn", turn_id="2")
+                target = initial.hits[3].record
+                self.assertIn("clearance", target.content)
+                if expand:
+                    memory.expand(target.ref, fetch_id=initial.fetch_id)
+                followup = memory.fetch("Strata prototype", conversation_id="new", turn_id="1",
+                                        intent=False)
+                promoted = [hit for hit in followup.hits if hit.record.ref == target.ref]
+                self.assertEqual(bool(promoted), expand)
+                if expand:
+                    self.assertTrue(promoted[0].reason.startswith("association via "))
+
     def test_anima_one_hop_without_reinforcement(self):
         for n, query in enumerate(("Anima", "salary", "authority")):
             self.m.fetch(query, conversation_id="learn", turn_id=str(n))

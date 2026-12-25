@@ -568,17 +568,24 @@ class _SQLiteArchive:
             event["retrieval_id"] = turn
             self._execute("INSERT INTO main.$fetches(ref,retrieval,data) VALUES(?,?,?)",
                             (key, turn, json.dumps(event)))
-            # Merge by best rank, breaking ties by capture order. Repeated queries
-            # contribute no extra weight. Retain any prior manual/search capture.
-            ranks = {}
-            for raw, in self._execute("SELECT data FROM main.$fetches WHERE retrieval=? ORDER BY seq", (turn,)):
-                for rank, hit in enumerate(json.loads(raw)["direct"]):
-                    ref = hit["ref"]
-                    ranks[ref] = min(rank, ranks.get(ref, rank))
-            existing, = self._execute("SELECT direct FROM main.$retrievals WHERE ref=?", (turn,)).fetchone()
-            manual = [ref for ref in json.loads(existing) if ref not in ranks]
-            direct = (manual + sorted(ranks, key=ranks.get))[:20]
-            self._execute("UPDATE main.$retrievals SET direct=? WHERE ref=?", (json.dumps(direct), turn))
+            self._merge_fetch_ranks(turn)
+
+    def _merge_fetch_ranks(self, turn):
+        # Merge by best rank, breaking ties by capture order. Repeated queries
+        # contribute no extra weight. Retain any prior manual/search capture.
+        ranks = {}
+        for raw, in self._execute("SELECT data FROM main.$fetches WHERE retrieval=? ORDER BY seq", (turn,)):
+            logged = json.loads(raw)
+            expanded = {item["anchor"] for item in logged["expansions"]}
+            for rank, hit in enumerate(logged["direct"]):
+                ref = hit["ref"]
+                # Only promote a direct anchor. Neighbors and suggestions
+                # cannot turn into new observations through expansion.
+                ranks[ref] = -1 if ref in expanded else min(rank, ranks.get(ref, rank))
+        existing, = self._execute("SELECT direct FROM main.$retrievals WHERE ref=?", (turn,)).fetchone()
+        manual = [ref for ref in json.loads(existing) if ref not in ranks]
+        direct = (manual + sorted(ranks, key=ranks.get))[:20]
+        self._execute("UPDATE main.$retrievals SET direct=? WHERE ref=?", (json.dumps(direct), turn))
 
     def remember_expansion(self, key, expansion):
         with self.transaction():
@@ -590,6 +597,7 @@ class _SQLiteArchive:
                 raise ValueError("Exchange was not delivered by this fetch")
             event["expansions"].append(expansion)
             self._execute("UPDATE main.$fetches SET data=? WHERE ref=?", (json.dumps(event), key))
+            self._merge_fetch_ranks(event["retrieval_id"])
 
     def retrievals(self, *, until="9999-12-31", include_prompt=True, recent=False):
         """Replay public turns in capture order. Prompts stay out of the association graph."""

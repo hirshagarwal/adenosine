@@ -25,7 +25,8 @@ def _terms(text):
 def _keywords(text):
     terms = _terms(text)
     stop = {"a", "an", "and", "the", "is", "are", "my", "i", "was", "do", "did",
-            "where", "what", "when", "which", "of", "in", "to", "at", "for", "can"}
+            "where", "what", "when", "which", "of", "in", "to", "at", "for", "can", "about", "me", "how", "does", "with", "we", "our", "on", "it",
+            "tell", "please", "remind", "you", "know"}
     return terms - stop or terms
 
 
@@ -52,6 +53,40 @@ def _search_page(record, terms):
     match = _excerpt(record, terms)
     start = max(0, min(match.offset - 320, len(record.content) - size))
     return replace(page(record, start, size), opening=record.content[:min(start, 320)])
+
+
+def _fetch_page(record, terms, allowance, count):
+    """Keep a contiguous source slice around the densest match."""
+    text = record.content
+    # Leave budget unused when the relevant context fits in a short excerpt.
+    size = 1600
+    if len(text) <= size and count(text) <= allowance:
+        return page(record)
+    window = _excerpt(record, terms)
+    anchor = window.offset + next((m.start() for m in re.finditer(r"[^\W_]+", window.record.content)
+                                   if m.group().casefold() in terms), 0)
+    # Start at the matching sentence when possible. Long unbroken turns
+    # still need a bounded fallback that includes the match.
+    boundary = r"(?<=[.!?])\s+|\n+"
+    start = max((m.end() for m in re.finditer(boundary, text[:anchor])), default=0)
+    if anchor - start >= size or count(text[start:anchor + 1]) > allowance:
+        start = anchor
+    low, high = 0, min(size, len(text) - start)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if count(text[start:start + middle]) <= allowance:
+            low = middle
+        else:
+            high = middle - 1
+    if not low:
+        return None
+    end = start + low
+    if end < len(text):
+        ends = [start + m.start() for m in re.finditer(boundary, text[start:end + 1])
+                if start + m.start() > anchor]
+        if ends and ends[-1] - start >= min(200, low // 2) and count(text[start:ends[-1]]) <= allowance:
+            end = ends[-1]
+    return page(record, start, end - start)
 
 
 class Memory:
@@ -628,6 +663,15 @@ class Memory:
                         and not terms.intersection(_terms(record.content))):
                     continue
             hit = _search_page(record, terms)
+            if fetch:
+                # BM25 rank alone gives even an incidental first hit full credit.
+                body = terms & _terms(hit.record.content)
+                if record.kind == "concept" and not body:
+                    continue
+                date_match = record.date and terms <= (
+                    _terms(metadata(record)) - _terms(metadata(replace(record, date=None))))
+                if not date_match and similarity < .50 and len(body) < min(2, len(terms)):
+                    continue
             parts = self._score_parts(query, terms, record, hit, lexical, similarity)
             ranking.append((sum(parts.values()), record.date or "", ref, hit))
         includes_concepts = kind in (None, "concept") or (isinstance(kind, tuple) and "concept" in kind)
@@ -683,6 +727,9 @@ class Memory:
             else:
                 ranking = self._rank(query, terms, now, False, kind, semantic, fetch=True)
             for score, _, ref, hit in ranking:
+                # A strong multi-term match makes partial matches less useful.
+                if direct and lane and len(terms) >= 3 and score < (2 / 3) * lane[0]["score"]:
+                    break
                 record = hit.record
                 reason = "direct" if direct else "state"
                 if not direct:
@@ -792,19 +839,11 @@ class Memory:
             if not remaining:
                 break
             allowance = max(1, remaining // max(1, min(3, len(selected)) - i))
-            hit = _search_page(self._flags(record, now), terms)
-            if self._count(hit.record.content) > allowance:
-                start = _excerpt(record, terms).offset
-                low, high = 0, min(len(record.content) - start, len(hit.record.content))
-                while low < high:
-                    middle = (low + high + 1) // 2
-                    if self._count(record.content[start:start + middle]) <= allowance:
-                        low = middle
-                    else:
-                        high = middle - 1
-                if not low:
-                    continue
-                hit = page(self._flags(record, now), start, low)
+            hit = _fetch_page(self._flags(record, now), terms, allowance, self._count)
+            if not hit:
+                continue
+            if hits and event["token_budget"] >= 200 and hit.next_offset and len(hit.record.content) < 200:
+                continue
             hit = replace(hit, opening="", reason=candidate["reason"])
             tokens = self._count(hit.record.content)
             total += tokens
